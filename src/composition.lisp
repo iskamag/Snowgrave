@@ -78,26 +78,38 @@
        :method-class (find-class 'closer-mop:standard-method)))))
 
 (closer-mop:define-method-combination source-standard ()
-  ((around (:around)) (before (:before)) (primary () :required t) (after (:after)))
-  (let ((body `(multiple-value-prog1
-                  (progn ,@(loop for method in before collect `(call-method ,method))
-                    (call-method ,(first primary) ,(rest primary)))
-                ,@(loop for method in (reverse after) collect `(call-method ,method)))))
-    (capture-method-composition (wrap-around-methods around body))))
+  ((around (:around)) (before (:before)) (primary ()) (after (:after)))
+  (cond (primary
+         (let ((body `(multiple-value-prog1
+                         (progn ,@(loop for method in before collect `(call-method ,method))
+                           (call-method ,(first primary) ,(rest primary)))
+                       ,@(loop for method in (reverse after) collect `(call-method ,method)))))
+           (capture-method-composition (wrap-around-methods around body))))
+        ((eq *composition-source* :inactive)
+         (method-combination-error "No primary method."))
+        (t
+         (setf *composition-source* :no-primary-method)
+         '(progn))))
 
 (closer-mop:define-method-combination source-short
     (qualifier operator identity &optional (order :most-specific-first))
-  ((around (:around)) (primary * :order order :required t))
+  ((around (:around)) (primary * :order order))
   ;; A single shared source producer avoids registering disposable combination
   ;; types in a host-global registry. Authored qualifiers retain their identity.
   (dolist (method primary)
     (unless (equal (method-qualifiers method) (list qualifier))
       (invalid-method-error method "Expected qualifier ~S." qualifier)))
-  (capture-method-composition
-   (wrap-around-methods
-    around
-    (if (and identity (null (rest primary))) `(call-method ,(first primary))
-        `(,operator ,@(mapcar (lambda (method) `(call-method ,method)) primary))))))
+  (cond (primary
+         (capture-method-composition
+          (wrap-around-methods
+           around
+           (if (and identity (null (rest primary))) `(call-method ,(first primary))
+               `(,operator ,@(mapcar (lambda (method) `(call-method ,method)) primary))))))
+        ((eq *composition-source* :inactive)
+         (method-combination-error "No primary method with qualifier ~S." qualifier))
+        (t
+         (setf *composition-source* :no-primary-method)
+         '(progn))))
 
 (defun effective-method-source (build generic gf methods)
   ;; Native accessors need not use the compatibility layer's GF class. A
@@ -117,7 +129,10 @@
                        (closer-mop:find-method-combination oracle 'source-standard nil)
                        (closer-mop:find-method-combination oracle (first specification) (rest specification)))
             methods)
-           (unless *composition-source*
-             (unsupported :method-composition "The MOP did not invoke the source method combination."))
-           (values-list *composition-source*))
+           (cond ((eq *composition-source* :no-primary-method)
+                  (values nil nil t))
+                 (*composition-source*
+                  (values-list *composition-source*))
+                 (t
+                  (unsupported :method-composition "The MOP did not invoke the source method combination."))))
       (fmakunbound name))))

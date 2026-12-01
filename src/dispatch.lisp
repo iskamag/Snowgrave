@@ -72,6 +72,10 @@
   `(error 'simple-error :format-control "No next method for ~S with arguments ~S."
           :format-arguments (list ',generic ,arguments)))
 
+(defun no-primary-method-form (generic arguments)
+  `(error 'simple-error :format-control "No primary method for ~S with arguments ~S."
+          :format-arguments (list ',generic ,arguments)))
+
 (defun generic-validator-form (build gf applicable arguments)
   (let* ((shape (method-lambda-shape (closer-mop:generic-function-lambda-list gf)))
          (method-shapes (mapcar (lambda (method) (method-lambda-shape (closer-mop:method-lambda-list method))) applicable))
@@ -130,22 +134,36 @@
   ;; Share each effective body across all cells with the same method list.
   ;; Repeating those bodies makes the host compiler's control-flow graph grow
   ;; unnecessarily, especially when most cells have no applicable method.
-  (loop for (applicable . indices) in (generic-method-groups build generic gf axes)
-        collect
-        (multiple-value-bind (effective options) (effective-method-source build generic gf applicable)
+  (let ((clauses nil)
+        (no-primary-indices nil))
+    (dolist (group (generic-method-groups build generic gf axes))
+      (destructuring-bind (applicable . indices) group
+        (multiple-value-bind (effective options no-primary-p)
+            (effective-method-source build generic gf applicable)
           (when options
             (unsupported :effective-options
                          "~S returned unsupported effective-method options." generic))
-          (make-generic-clause
-           :indices (nreverse indices)
-           :body (list
-                  (if (method-call-abi-list-parameter abi)
-                      (generic-validator-form build gf applicable (method-call-abi-list-parameter abi))
-                      `(when ,overflow
-                         (error ',(closed-name build '%program-error)
-                                :format-control "Too many arguments for closed generic ~S."
-                                :format-arguments (list ',generic))))
-                  (emit-effective-source build generic effective abi))))))
+          (if no-primary-p
+              (setf no-primary-indices (nconc no-primary-indices (nreverse indices)))
+              (push (make-generic-clause
+                     :indices (nreverse indices)
+                     :body (list
+                            (if (method-call-abi-list-parameter abi)
+                                (generic-validator-form build gf applicable (method-call-abi-list-parameter abi))
+                                `(when ,overflow
+                                   (error ',(closed-name build '%program-error)
+                                          :format-control "Too many arguments for closed generic ~S."
+                                          :format-arguments (list ',generic))))
+                            (emit-effective-source build generic effective abi)))
+                    clauses)))))
+    (when no-primary-indices
+      (push (make-generic-clause
+             :indices no-primary-indices
+             :body (list (no-primary-method-form
+                          generic (or (method-call-abi-list-parameter abi)
+                                      `(append ,(call-abi-list abi) ,overflow)))))
+            clauses))
+    (nreverse clauses)))
 
 (defun project-dispatch-domains (build axes)
   ;; Projection is explicit: class metaobjects stay in builder-only cuts.
