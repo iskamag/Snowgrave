@@ -99,13 +99,18 @@
   (emit-form build
              `(define-condition ,(closed-name build '%program-error)
                   (simple-condition program-error) ()))
-  ;; Emit owned DEFTYPE and DEFINE-CONDITION definitions before records so
-  ;; closed DEFSTRUCT slot types and method bodies can reference them.
+  ;; Emit owned DEFTYPE definitions before records (so DEFSTRUCT slot types can
+  ;; reference them), and owned DEFINE-CONDITION definitions after records (so
+  ;; condition slot types can reference closed DEFSTRUCT record classes).
   (dolist (form (build-forms build))
-    (case (first form)
-      (deftype (emit-form build (rewrite-type-definition build form :closed)))
-      (define-condition (emit-form build (rewrite-condition-definition build form :closed)))))
+    (when (eq (first form) 'deftype)
+      (emit-form build (rewrite-type-definition build form :closed))))
   (emit-records build)
+  (dolist (form (build-forms build))
+    (when (eq (first form) 'define-condition)
+      (emit-form build (rewrite-condition-definition build form :closed))))
+  (when (build-conditions build)
+    (emit-form build (condition-resolver-form build :closed)))
   (when (usage-needs-metadata-p (build-usage build)) (emit-metadata build))
   (when (usage-flag-p (build-usage build) 'equalp) (emit-observations build))
   (emit-generics build)

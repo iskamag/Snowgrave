@@ -18,8 +18,18 @@
         (intern "MAKE-INSTANCE" package))
       (open-name build '%make-instance)))
 
+(defun condition-resolver-form (build phase)
+  (let ((datum (gensym "DATUM")))
+    `(defun ,(mapped-name build '%resolve-condition-designator phase) (,datum)
+       (case ,datum
+         ,@(loop for condition in (build-conditions build)
+                 collect `((,condition) ',(mapped-name build condition phase)))
+         (otherwise ,datum)))))
+
 (defun emit-open-record-helpers (build)
   "Keep stage-one construction in its isolated CLOS class namespace."
+  (when (build-conditions build)
+    (compile-definition (condition-resolver-form build :open)))
   (when (build-classes build)
     (let ((class (gensym "CLASS")) (initargs (gensym "INITARGS"))
           (binding (gensym "BINDING")) (target (gensym "TARGET"))
@@ -68,6 +78,7 @@
              (find-if (lambda (name) (eq type (open-name build name)))
                       (build-types build))
              type))
+        ((and (consp type) (member (first type) '(member eql satisfies))) type)
         ((consp type) (mapcar (lambda (part) (restore-record-type build part)) type))
         (t type)))
 
@@ -84,14 +95,20 @@
              (eq (symbol-package type) (find-package :common-lisp))))
         ((and (consp type) (member (first type) '(and or not)))
          (every (lambda (part) (record-slot-type-supported-p build part)) (rest type)))
+        ((and (consp type) (member (first type) '(member eql)))
+         (every (lambda (part) (or (symbolp part) (numberp part) (characterp part))) (rest type)))
+        ((and (consp type) (member (first type) (build-types build)))
+         t)
         ((and (consp type)
               (member (first type) '(integer rational real float short-float single-float
                                     double-float long-float signed-byte unsigned-byte mod
                                     complex array simple-array vector simple-vector
                                     bit-vector simple-bit-vector string simple-string
-                                    base-string simple-base-string cons member eql)))
+                                    base-string simple-base-string cons)))
          (labels ((native-component-p (part)
                     (cond ((member part (build-classes build)) nil)
+                          ((member part (build-types build)) t)
+                          ((member part (build-conditions build)) t)
                           ((consp part) (and (native-component-p (car part))
                                              (native-component-p (cdr part))))
                           ((symbolp part) (or (eq (symbol-package part) (find-package :common-lisp))
@@ -156,7 +173,18 @@
   ;; Retain the declared spelling when this host aliases float formats that
   ;; the receiving compiler distinguishes (notably Mezzano's SHORT-FLOAT).
   (cond ((member type '(short-float single-float double-float long-float)) type)
-        ((consp type) (some #'record-float-format type))))
+        ((consp type)
+         (case (first type)
+           ((short-float single-float double-float long-float) (first type))
+           ((or and not complex) (some #'record-float-format (rest type)))
+           (otherwise nil)))
+        ((and (symbolp type)
+              (not (member type '(nil t *)))
+              (subtypep type 'float))
+         (cond ((subtypep type 'single-float) 'single-float)
+               ((subtypep type 'double-float) 'double-float)
+               ((subtypep type 'short-float) 'short-float)
+               ((subtypep type 'long-float) 'long-float)))))
 
 (defun record-storage-initializer (type)
   "Return an inert unbound initializer and its portable storage type."

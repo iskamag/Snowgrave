@@ -151,10 +151,28 @@
             (when (usage-slot-p usage :read name)
               (usage-mark-slot usage :write name)))))))
 
+(defun scan-condition-forms (build usage form)
+  (dolist (slot (fourth form))
+    (when (consp slot)
+      (loop for (key value) on (rest slot) by #'cddr
+            when (eq key :initform) do (scan-usage-form build usage value))))
+  (dolist (option (cddddr form))
+    (case (first option)
+      (:default-initargs
+       (loop for (key value) on (rest option) by #'cddr
+             do (scan-usage-form build usage value)))
+      (:report
+       (when (and (consp (second option)) (eq (first (second option)) 'lambda))
+         (scan-usage-form build usage (second option)))))))
+
 (defun scan-usage (build)
   "Index the retained helper surface reachable from the normalized source."
   (let ((usage (make-usage)))
-    (dolist (form (build-forms build)) (scan-usage-form build usage form))
+    (dolist (form (build-forms build))
+      (case (first form)
+        (define-condition (scan-condition-forms build usage form))
+        (deftype nil)
+        (otherwise (scan-usage-form build usage form))))
     (scan-class-accessors build usage)
     (scan-class-defaults build usage)
     (scan-constructor-writes build usage)

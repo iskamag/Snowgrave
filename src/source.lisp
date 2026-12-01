@@ -106,6 +106,8 @@
           (build-method-sources build) (nreverse (build-method-sources build)))
     (dolist (names (list (build-classes build) (build-conditions build) (build-types build)
                         (build-functions build) (build-globals build)
+                        (append (build-functions build) (build-generics build)
+                                (build-condition-accessors build))
                         (loop for form in forms when (eq (first form) 'define-method-combination)
                               collect (second form))))
       (unless (= (length names) (length (remove-duplicates names :test #'equal)))
@@ -156,10 +158,27 @@
                      (otherwise option)))
                  options))))
 
+(defun rewrite-type-body-form (build form phase)
+  "Rewrite a DEFTYPE body expression without pooling into runtime %LITERALS
+(so standalone COMPILE-FILE can expand DEFTYPEs at compile time)."
+  (cond
+    ((quoted form) `',(rewrite-type build (second form) phase))
+    ((and (consp form) (member (first form) '(list list* cons)))
+     (cons (first form)
+           (mapcar (lambda (part) (rewrite-type-body-form build part phase)) (rest form))))
+    ((consp form)
+     ;; Preserve general compile-time expander expressions while mapping owned types/constants.
+     (mapcar (lambda (part) (rewrite-type-body-form build part phase)) form))
+    ((and (symbolp form) (member form (build-constants build)))
+     (mapped-name build form phase))
+    (t form)))
+
 (defun rewrite-type-definition (build form phase)
   (destructuring-bind (operator name lambda-list &rest body) form
-    (let ((rewritten (rewrite-form build `(lambda ,lambda-list ,@body) phase)))
-      `(,operator ,(mapped-name build name phase) ,(second rewritten) ,@(cddr rewritten)))))
+    (multiple-value-bind (prefix executable) (body-parts body)
+      `(,operator ,(mapped-name build name phase) ,lambda-list
+         ,@prefix
+         ,@(mapcar (lambda (expr) (rewrite-type-body-form build expr phase)) executable)))))
 
 (defun open-definition (build form)
   (case (first form)

@@ -87,7 +87,7 @@
                (defmethod (normalize-source-method form environment))
                (defclass (normalize-source-class form environment))
                (define-condition (normalize-source-condition form environment))
-               (deftype (normalize-source-type form environment))
+               (deftype form)
                ((defvar defparameter defconstant)
                 (if (cddr form)
                     (list* (first form) (second form)
