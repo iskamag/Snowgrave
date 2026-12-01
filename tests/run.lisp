@@ -26,6 +26,7 @@
     (constant-tests)
     (logical-equalp-tests)
     (logical-metadata-tests)
+    (condition-and-type-tests)
     (frozen-macro-tests)
     (fresh-artifact-test)
     (pruned-helper-tests)

@@ -62,7 +62,12 @@
 (defun restore-record-type (build type)
   (cond ((symbolp type)
          (or (find-if (lambda (name) (eq type (open-name build name)))
-                      (build-classes build)) type))
+                      (build-classes build))
+             (find-if (lambda (name) (eq type (open-name build name)))
+                      (build-conditions build))
+             (find-if (lambda (name) (eq type (open-name build name)))
+                      (build-types build))
+             type))
         ((consp type) (mapcar (lambda (part) (restore-record-type build part)) type))
         (t type)))
 
@@ -74,6 +79,8 @@
     (return-from record-slot-type-supported-p nil))
   (cond ((symbolp type)
          (or (member type (build-classes build))
+             (member type (build-conditions build))
+             (member type (build-types build))
              (eq (symbol-package type) (find-package :common-lisp))))
         ((and (consp type) (member (first type) '(and or not)))
          (every (lambda (part) (record-slot-type-supported-p build part)) (rest type)))
@@ -205,7 +212,7 @@
          (cons (first type) (mapcar (lambda (part) (closed-slot-type-test build part value)) (rest type))))
         ((and (consp type) (eq (first type) 'not) (= (length type) 2))
          `(not ,(closed-slot-type-test build (second type) value)))
-        (t `(typep ,value ',type))))
+        (t `(typep ,value ',(rewrite-type build type :closed)))))
 
 (defun trivial-slot-type-p (type)
   "TYPEP against T never fails, so its check is dead code."

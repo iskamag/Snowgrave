@@ -3,7 +3,8 @@
 ;;; Disposable state for the open and closed compilation namespaces.
 (defstruct build
   identity declaration forms open-package output-package
-  classes functions generics globals constants method-sources layouts
+  classes conditions condition-accessors types
+  functions generics globals constants method-sources layouts
   (generic-plans nil) (slot-plans nil) (accessor-functions nil)
   (generated nil) (sequence 0)
   (open-names (make-hash-table :test #'equal))
@@ -39,8 +40,11 @@
                          (consp (rest name)) (null (cddr name)) (symbolp (second name)))))
 (defun source-function-p (build name)
   (or (member name (build-functions build) :test #'equal)
-      (member name (build-generics build) :test #'equal)))
+      (member name (build-generics build) :test #'equal)
+      (member name (build-condition-accessors build) :test #'equal)))
 (defun source-class-p (build name) (member name (build-classes build)))
+(defun source-condition-p (build name) (member name (build-conditions build)))
+(defun source-type-p (build name) (member name (build-types build)))
 (defun find-source-definition (build operator name)
   (find-if (lambda (form) (and (eq (first form) operator) (equal (second form) name)))
            (build-forms build)))

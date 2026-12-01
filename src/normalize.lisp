@@ -37,11 +37,44 @@
            ,(append (subseq lambda-list 0 count) (nthcdr count (second normalized)))
          ,@(cddr normalized)))))
 
+(defun normalize-source-condition (form environment)
+  (destructuring-bind (operator name parents slots &rest options) form
+    `(,operator ,name ,parents
+       ,(mapcar (lambda (slot)
+                  (if (symbolp slot) slot
+                      (cons (first slot)
+                            (loop for (key value) on (rest slot) by #'cddr
+                                  append (list key
+                                               (if (eq key :initform)
+                                                   (normalize-source-expression value environment)
+                                                   value))))))
+                slots)
+       ,@(mapcar (lambda (option)
+                   (case (first option)
+                     (:default-initargs
+                      (cons :default-initargs
+                            (loop for (key value) on (rest option) by #'cddr
+                                  append (list key (normalize-source-expression value environment)))))
+                     (:report
+                      (let ((spec (second option)))
+                        (if (and (consp spec) (eq (first spec) 'lambda))
+                            (list :report (normalize-source-expression spec environment))
+                            option)))
+                     (otherwise option)))
+                 options))))
+
+(defun normalize-source-type (form environment)
+  (destructuring-bind (operator name lambda-list &rest body) form
+    (let ((normalized (normalize-source-expression `(lambda ,lambda-list ,@body) environment)))
+      `(,operator ,name ,(second normalized) ,@(cddr normalized)))))
+
 (defun normalize-owned-source (build)
   "Freeze owned bodies and initializers once, preserving names and literals."
   (let ((environment
           (cl-environments:augment-environment
-           nil :function (remove-duplicates (append (build-functions build) (build-generics build))
+           nil :function (remove-duplicates (append (build-functions build)
+                                                    (build-generics build)
+                                                    (build-condition-accessors build))
                                             :test #'equal))))
     (setf (build-forms build)
           (mapcar
@@ -53,6 +86,8 @@
                   (list* 'defun (second form) (rest normalized))))
                (defmethod (normalize-source-method form environment))
                (defclass (normalize-source-class form environment))
+               (define-condition (normalize-source-condition form environment))
+               (deftype (normalize-source-type form environment))
                ((defvar defparameter defconstant)
                 (if (cddr form)
                     (list* (first form) (second form)

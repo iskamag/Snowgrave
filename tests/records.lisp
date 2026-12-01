@@ -153,3 +153,42 @@
        "(entry)" "((entry ()))" "()")
     (compare-entry unit package "ENTRY" nil
                    (list (list 7 t t nil (find-symbol "CHILD" package)) nil))))
+
+(defun condition-and-type-tests ()
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :conditions-and-types
+       "((deftype u64 () '(unsigned-byte 64))
+          (deftype mode () '(member :ro :rw))
+          (define-condition base-fault (error)
+            ((code :initarg :code :initform 0 :reader fault-code :type u64))
+            (:report (lambda (c stream)
+                       (declare (ignore c))
+                       (write-string \"base-fault\" stream))))
+          (define-condition sub-fault (base-fault)
+            ((mode :initarg :mode :reader fault-mode :type mode))
+            (:report \"sub-fault\"))
+          (defclass box ()
+            ((word :initarg :word :type u64 :accessor box-word)))
+          (defun trigger (n)
+            (declare (type u64 n))
+            (restart-case
+                (error 'sub-fault :code n :mode :ro)
+              (use-value (v) v)))
+          (defun entry (n)
+            (let ((b (make-instance 'box :word n))
+                  (c (make-condition 'sub-fault :code (+ n 1) :mode :rw)))
+              (check-type n u64)
+              (values
+                (box-word b)
+                (typep c 'base-fault)
+                (typep c 'sub-fault)
+                (fault-code c)
+                (fault-mode c)
+                (handler-case (trigger n)
+                  (sub-fault (err) (list :caught (fault-code err) (fault-mode err))))
+                (handler-bind ((base-fault (lambda (err) (invoke-restart 'use-value (+ (fault-code err) 10)))))
+                  (trigger n))))))"
+       "(entry)" "((entry (integer)))" "(box-word (setf box-word))")
+    (compare-entry unit package "ENTRY" '(42)
+                   '((42 t t 43 :rw (:caught 42 :ro) 52) nil))))

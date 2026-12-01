@@ -99,6 +99,12 @@
   (emit-form build
              `(define-condition ,(closed-name build '%program-error)
                   (simple-condition program-error) ()))
+  ;; Emit owned DEFTYPE and DEFINE-CONDITION definitions before records so
+  ;; closed DEFSTRUCT slot types and method bodies can reference them.
+  (dolist (form (build-forms build))
+    (case (first form)
+      (deftype (emit-form build (rewrite-type-definition build form :closed)))
+      (define-condition (emit-form build (rewrite-condition-definition build form :closed)))))
   (emit-records build)
   (when (usage-needs-metadata-p (build-usage build)) (emit-metadata build))
   (when (usage-flag-p (build-usage build) 'equalp) (emit-observations build))

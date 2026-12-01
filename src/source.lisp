@@ -73,6 +73,22 @@
                         (:writer (pushnew value (build-generics build) :test #'equal))
                         (:accessor (pushnew value (build-generics build) :test #'equal)
                                    (pushnew (list 'setf value) (build-generics build) :test #'equal)))))))
+        (define-condition
+         (unless (and (symbolp (second form)) (listp (third form)) (listp (fourth form)))
+           (unsupported :definition "Invalid DEFINE-CONDITION ~S." form))
+         (push (second form) (build-conditions build))
+         (dolist (slot (fourth form))
+           (when (consp slot)
+             (loop for (key value) on (rest slot) by #'cddr
+                   do (case key
+                        (:reader (pushnew value (build-condition-accessors build) :test #'equal))
+                        (:writer (pushnew value (build-condition-accessors build) :test #'equal))
+                        (:accessor (pushnew value (build-condition-accessors build) :test #'equal)
+                                   (pushnew (list 'setf value) (build-condition-accessors build) :test #'equal)))))))
+        (deftype
+         (unless (and (symbolp (second form)) (listp (third form)))
+           (unsupported :definition "Invalid DEFTYPE ~S." form))
+         (push (second form) (build-types build)))
         (defgeneric (pushnew (second form) (build-generics build) :test #'equal))
         (defmethod (push form (build-method-sources build))
                    (pushnew (second form) (build-generics build) :test #'equal))
@@ -82,15 +98,21 @@
          (when (eq (first form) 'defconstant) (push (second form) (build-constants build))))
         (otherwise (unsupported :definition "Unsupported top-level form ~S." (first form)))))
     (setf (build-classes build) (nreverse (build-classes build))
+          (build-conditions build) (nreverse (build-conditions build))
+          (build-condition-accessors build) (nreverse (build-condition-accessors build))
+          (build-types build) (nreverse (build-types build))
           (build-functions build) (nreverse (build-functions build))
           (build-generics build) (nreverse (build-generics build))
           (build-method-sources build) (nreverse (build-method-sources build)))
-    (dolist (names (list (build-classes build) (build-functions build) (build-globals build)
+    (dolist (names (list (build-classes build) (build-conditions build) (build-types build)
+                        (build-functions build) (build-globals build)
                         (loop for form in forms when (eq (first form) 'define-method-combination)
                               collect (second form))))
       (unless (= (length names) (length (remove-duplicates names :test #'equal)))
         (unsupported :redefinition "Repeated source definitions require a new unit.")))
-    (dolist (name (append (build-classes build) (build-functions build) (build-generics build)
+    (dolist (name (append (build-classes build) (build-conditions build)
+                         (build-condition-accessors build) (build-types build)
+                         (build-functions build) (build-generics build)
                          (loop for form in forms when (eq (first form) 'define-method-combination)
                                collect (second form))))
       (when (and (symbolp name) (eq (symbol-package name) (find-package :cl))
@@ -98,6 +120,46 @@
         (unsupported :standard-definition "Cannot replace standard definition ~S." name))
       (open-name build name)
       (closed-name build name))))
+
+(defun rewrite-condition-definition (build form phase)
+  (destructuring-bind (operator name parents slots &rest options) form
+    `(,operator ,(mapped-name build name phase)
+       ,(mapcar (lambda (parent)
+                  (if (source-condition-p build parent) (mapped-name build parent phase) parent))
+                parents)
+       ,(mapcar (lambda (slot)
+                  (if (symbolp slot) slot
+                      (cons (first slot)
+                            (loop for (key value) on (rest slot) by #'cddr
+                                  append (list key
+                                               (case key
+                                                 ((:reader :writer :accessor)
+                                                  (mapped-name build value phase))
+                                                 (:initform (rewrite-form build value phase))
+                                                 (:type (rewrite-type build value phase))
+                                                 (otherwise value)))))))
+                slots)
+       ,@(mapcar (lambda (option)
+                   (case (first option)
+                     (:default-initargs
+                      (cons :default-initargs
+                            (loop for (key value) on (rest option) by #'cddr
+                                  append (list key (rewrite-form build value phase)))))
+                     (:report
+                      (let ((spec (second option)))
+                        (list :report
+                              (cond ((stringp spec) spec)
+                                    ((symbolp spec) (resolve-ordinary-function build spec phase nil))
+                                    ((and (consp spec) (eq (first spec) 'lambda))
+                                     (rewrite-form build spec phase))
+                                    (t (unsupported :definition "Invalid :REPORT option ~S." option))))))
+                     (otherwise option)))
+                 options))))
+
+(defun rewrite-type-definition (build form phase)
+  (destructuring-bind (operator name lambda-list &rest body) form
+    (let ((rewritten (rewrite-form build `(lambda ,lambda-list ,@body) phase)))
+      `(,operator ,(mapped-name build name phase) ,(second rewritten) ,@(cddr rewritten)))))
 
 (defun open-definition (build form)
   (case (first form)
@@ -110,6 +172,8 @@
           (:initform (rewrite-form build value :open))
           (:type (rewrite-type build value :open))
           (otherwise value)))))
+    (define-condition (rewrite-condition-definition build form :open))
+    (deftype (rewrite-type-definition build form :open))
     (defgeneric
      `(closer-mop:defgeneric ,(open-name build (second form)) ,(third form)
         ,@(mapcar (lambda (option)
