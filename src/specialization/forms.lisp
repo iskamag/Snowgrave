@@ -469,7 +469,11 @@
     (multiple-value-call (specialize-multiple-value-call-form configuration form environment))
     (funcall (specialize-funcall-form configuration form environment))
     (otherwise
-     (cond ((and (symbolp (first form)) (special-operator-p (first form)))
+     (cond ((and (symbolp (first form))
+                 (eq (first form) (unit-plan-direct-call-op (configuration-plan configuration))))
+            (let ((target (second (second form))))
+              (specialize-known-call configuration target *direct-forward-args* *direct-forward-facts* environment)))
+           ((and (symbolp (first form)) (special-operator-p (first form)))
             (unsupported :configuration-form "Unsupported configured special form ~S." (first form)))
            ((and (consp (first form)) (eq (caar form) 'lambda))
             (multiple-value-bind (arguments facts) (specialize-arguments configuration (rest form) environment)

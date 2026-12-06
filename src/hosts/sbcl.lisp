@@ -9,6 +9,21 @@
   ;; declaration still expresses the lifetime of this ordinary cons.
   `(cons ,(second form) nil))
 
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:%rplacd)) form)
+  (declare (ignore operator))
+  ;; SBCL expands LOOP append/collect/nconc into %RPLACD, which returns VAL.
+  (let ((cons (gensym "CONS")) (val (gensym "VAL")))
+    `(let ((,cons ,(second form)) (,val ,(third form)))
+       (rplacd ,cons ,val)
+       ,val)))
+
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:%rplaca)) form)
+  (declare (ignore operator))
+  (let ((cons (gensym "CONS")) (val (gensym "VAL")))
+    `(let ((,cons ,(second form)) (,val ,(third form)))
+       (rplaca ,cons ,val)
+       ,val)))
+
 (defmethod normalize-host-operation ((operator (eql 'sb-impl::xsubtract)) form)
   (declare (ignore operator))
   (let ((delta (gensym "DELTA")) (old (gensym "OLD")))

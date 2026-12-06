@@ -505,4 +505,56 @@
         ;; Unused keyword escaping callable must be audited!
         (check-signals (snowgrave:snowgrave-error :configuration-indirect-call)
           (snowgrave:bind-entry unit (sym "UNUSED-KEY-ESCAPE") '(5))
-          "Escaping lambda in unused &ALLOW-OTHER-KEYS argument bypassed audit")))))
+          "Escaping lambda in unused &ALLOW-OTHER-KEYS argument bypassed audit"))))
+  ;; Multiple inheritance: two superclasses declaring the same merged CLOS slot role
+  ;; agree on the singleton role (allowed), while conflicting role groups reject!
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :mi-merged-role
+       "((defclass dep () ((n :initform 7 :reader dep-n)))
+         (defclass dep2 () ((n :initform 9 :reader dep-n)))
+         (defclass left-mixin () ((shared :initarg :shared :reader left-shared)))
+         (defclass right-mixin () ((shared :initarg :shared :reader right-shared)
+                                   (other :initarg :other :reader right-other)))
+         (defclass combined (left-mixin right-mixin) ())
+         (defun mk () (make-instance 'combined :shared (make-instance 'dep) :other (make-instance 'dep2)))
+         (defun run (c) (+ (dep-n (left-shared c)) (dep-n (right-other c)))))"
+       "(mk run)"
+       "((mk ()) (run (combined)))"
+       "(dep-n left-shared right-shared right-other)")
+    (let* ((obj (funcall (snowgrave:unit-function unit (find-symbol "MK" package))))
+           (ok-roles (fixture-read package "((left-mixin shared) (right-mixin shared other))"))
+           (conflict-roles (fixture-read package "((left-mixin shared) (right-mixin (shared other)))"))
+           (bound (snowgrave:bind-entry unit (find-symbol "RUN" package) (list obj) :roles ok-roles)))
+      (check (= 16 (funcall bound)) "Multiple-inheritance merged role failed to bind")
+      (check-signals (snowgrave:snowgrave-error :configuration-role)
+        (snowgrave:bind-entry unit (find-symbol "RUN" package) (list obj) :roles conflict-roles)
+        "Conflicting repeated role across superclasses was not rejected")))
+  ;; Configured &KEY generics (with :before/:after/:around, CALL-NEXT-METHOD, and key validation)
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :configured-key-generics
+       "((defclass base () ((log :initform nil :accessor base-log)))
+         (defclass sub (base) ())
+         (defgeneric op (obj x &key))
+         (defmethod op ((obj base) x &key (scale 1) (offset 0))
+           (+ (* x scale) offset))
+         (defmethod op :around ((obj sub) x &key (bonus 0))
+           (if (next-method-p)
+               (+ (call-next-method) bonus)
+               x))
+         (defun mk () (make-instance 'sub))
+         (defun call-default (o x) (op o x))
+         (defun call-keys (o x) (op o x :scale 3 :offset 2 :bonus 10))
+         (defun call-bad-key (o x) (op o x :bogus 1)))"
+       "(mk call-default call-keys call-bad-key)"
+       "((mk ()) (call-default (sub fixnum)) (call-keys (sub fixnum)) (call-bad-key (sub fixnum)))"
+       "(base-log (setf base-log) op)")
+    (let* ((obj (funcall (snowgrave:unit-function unit (find-symbol "MK" package))))
+           (b-def (snowgrave:bind-entry unit (find-symbol "CALL-DEFAULT" package) (list obj 5)))
+           (b-key (snowgrave:bind-entry unit (find-symbol "CALL-KEYS" package) (list obj 5))))
+      (check (= 5 (funcall b-def)) "Configured &KEY generic default call failed")
+      (check (= 27 (funcall b-key)) "Configured &KEY generic with :around + CALL-NEXT-METHOD failed")
+      (check-signals (snowgrave:snowgrave-error :configuration-arity)
+        (snowgrave:bind-entry unit (find-symbol "CALL-BAD-KEY" package) (list obj 5))
+        "Unknown keyword on configured &KEY generic was not rejected"))))

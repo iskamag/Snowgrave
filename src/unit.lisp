@@ -50,7 +50,9 @@
                                    (loop for layout in (build-layouts build)
                                          append (list (class-description-constructor layout)
                                                       (class-description-allocator layout)))))
-   :layouts (build-layouts build)))
+   :layouts (build-layouts build)
+   :direct-methods (nreverse (build-direct-methods build))
+   :direct-call-op (closed-name build '%direct-call)))
 
 (defun discard-builder (build)
   (let ((package (build-open-package build)))

@@ -61,11 +61,17 @@
          (allowed (remove-duplicates values))
          (roles (configuration-roles configuration))
          (fields (configuration-fields configuration)))
+    (unless (= (length names) (length (remove-duplicates names)))
+      (unsupported :configuration-role "Repeated role in group ~S." group))
     (dolist (slot slots)
-      (when (assoc (slot-description-name slot) (gethash object roles))
-        (unsupported :configuration-role "Repeated role ~S." (slot-description-name slot)))
-      (push (cons (slot-description-name slot) allowed) (gethash object roles))
-      (push (cons object allowed) (gethash (slot-description-field slot) fields)))
+      (let ((existing (assoc (slot-description-name slot) (gethash object roles))))
+        (if existing
+            (unless (and (= (length (cdr existing)) (length allowed))
+                         (every (lambda (v) (member v (cdr existing) :test #'eq)) allowed))
+              (unsupported :configuration-role "Conflicting repeated role ~S." (slot-description-name slot)))
+            (progn
+              (push (cons (slot-description-name slot) allowed) (gethash object roles))
+              (push (cons object allowed) (gethash (slot-description-field slot) fields))))))
     values))
 
 (defun prepare-configuration (unit roots declarations)

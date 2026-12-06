@@ -25,6 +25,9 @@
                       (dolist (form (closed-unit-source unit))
                         (when (eq (first form) 'defun)
                           (setf (gethash (second form) functions) (make-function-source :form form))))
+                      (dolist (form (unit-plan-direct-methods plan))
+                        (when (eq (first form) 'defun)
+                          (setf (gethash (second form) functions) (make-function-source :form form))))
                       functions))))))
 
 (defun configuration-function-source (configuration name)

@@ -104,7 +104,7 @@
          (allow (or (lambda-shape-allow shape) (some #'lambda-shape-allow method-shapes)))
          (required (loop repeat (length (lambda-shape-required shape)) collect (gensym "REQUIRED")))
          (optional (loop repeat (length (lambda-shape-optional shape)) collect (gensym "OPTIONAL")))
-         (rest (when (or (lambda-shape-rest shape) (lambda-shape-keyp shape)) (gensym "REST")))
+         (rest (when (lambda-shape-rest shape) (gensym "REST")))
          (key-variables (mapcar (lambda (key) (list (list key (gensym "KEY")))) keys))
          (variables (append required optional (when rest (list rest))
                             (when (lambda-shape-keyp shape) (mapcar #'cadar key-variables))))
@@ -117,7 +117,7 @@
                              ,@(when (and (lambda-shape-keyp shape) allow) '(&allow-other-keys)))
                   ,@(when variables `((declare (ignore ,@variables))))
                   (values)))
-    `(apply #',name ,arguments)))
+    (values `(apply #',name ,arguments) name)))
 
 (defun axis-strides (axes)
   "Row-major stride per axis in the flattened cell index."
@@ -151,12 +151,15 @@
                        (push (list applicable index) groups))))))
     (nreverse groups)))
 
-(defun generic-dispatch-clauses (build generic gf axes abi overflow)
+(defun generic-dispatch-clauses (build generic gf shape axes abi overflow)
   ;; Share each effective body across all cells with the same method list.
   ;; Repeating those bodies makes the host compiler's control-flow graph grow
   ;; unnecessarily, especially when most cells have no applicable method.
   (let ((clauses nil)
-        (no-primary-indices nil))
+        (no-primary-indices nil)
+        (direct-key-p (and (method-call-abi-list-parameter abi)
+                           (lambda-shape-keyp shape)
+                           (not (lambda-shape-rest shape)))))
     (dolist (group (generic-method-groups build generic gf axes))
       (destructuring-bind (applicable . indices) group
         (multiple-value-bind (effective options no-primary-p)
@@ -166,17 +169,25 @@
                          "~S returned unsupported effective-method options." generic))
           (if no-primary-p
               (setf no-primary-indices (nconc no-primary-indices (nreverse indices)))
-              (push (make-generic-clause
-                     :indices (nreverse indices)
-                     :body (list
-                            (if (method-call-abi-list-parameter abi)
-                                (generic-validator-form build gf applicable (method-call-abi-list-parameter abi))
-                                `(when ,overflow
-                                   (error ',(closed-name build '%program-error)
-                                          :format-control "Too many arguments for closed generic ~S."
-                                          :format-arguments (list ',generic))))
-                            (emit-effective-source build generic effective abi)))
-                    clauses)))))
+              (multiple-value-bind (validator-form validator-name)
+                  (if (method-call-abi-list-parameter abi)
+                      (generic-validator-form build gf applicable (method-call-abi-list-parameter abi))
+                      (values `(when ,overflow
+                                 (error ',(closed-name build '%program-error)
+                                        :format-control "Too many arguments for closed generic ~S."
+                                        :format-arguments (list ',generic)))
+                              nil))
+                (let ((direct-eff (when direct-key-p
+                                    (emit-direct-effective-source build generic effective))))
+                  (push (make-generic-clause
+                         :indices (nreverse indices)
+                         :body (list validator-form
+                                     (emit-effective-source build generic effective abi))
+                         :direct-body (when (and direct-eff validator-name)
+                                        (list (list (closed-name build '%direct-call)
+                                                    (list 'quote validator-name))
+                                              direct-eff)))
+                        clauses)))))))
     (when no-primary-indices
       (push (make-generic-clause
              :indices no-primary-indices
@@ -257,7 +268,7 @@
          (abi (make-generic-call-abi shape))
          (overflow (unless (method-call-abi-list-parameter abi) (gensym "EXCESS-ARGUMENTS")))
          (*method-source-cache* (make-hash-table :test #'equal))
-         (clauses (generic-dispatch-clauses build generic gf axes abi overflow)))
+         (clauses (generic-dispatch-clauses build generic gf shape axes abi overflow)))
     (push (make-generic-plan :name (closed-name build generic) :source generic
                 :required required :optional (length (lambda-shape-optional shape))
                 :variable-tail (not (null (method-call-abi-list-parameter abi)))

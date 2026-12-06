@@ -221,4 +221,16 @@
                   "((declaim (optimize (safety 0) (debug 0))) (defun entry () 1))")
       (check (and (= safety-before ccl::*nx-safety*)
                   (= debug-before ccl::*nx-debug*))
-             "DECLAIM OPTIMIZE leaked into host CCL global policy"))))
+             "DECLAIM OPTIMIZE leaked into host CCL global policy"))
+    ;; LOOP append/nconc expands to SB-KERNEL:%RPLACD on SBCL; must close & preserve semantics.
+    (multiple-value-bind (unit package)
+        (make-fixture :loop-append-rplacd
+                      "((defun entry (plist)
+                          (loop for (k v) on plist by #'cddr
+                                unless (eq k :skip)
+                                append (list k v))))"
+                      "(entry)" "((entry (list)))" "()")
+      (check (equal '(:a 1 :b 3)
+                    (funcall (snowgrave:unit-function unit (find-symbol "ENTRY" package))
+                             '(:a 1 :skip 2 :b 3)))
+             "LOOP append failed after %RPLACD host normalization"))))

@@ -206,6 +206,79 @@
         (t (unsupported :method-source "No owned body for a method of ~S." generic)))
       name)))
 
+(defun emitted-direct-method-function (build generic method next-methods)
+  "Emit a direct-argument (non-&rest) method source into BUILD-DIRECT-METHODS for
+zero-consing configured specialization of &KEY generics."
+  (let* ((key (list :direct method next-methods))
+         (existing (gethash key *method-source-cache*)))
+    (when existing (return-from emitted-direct-method-function existing))
+    (let ((source (owned-method-source build generic method)))
+      (unless source (return-from emitted-direct-method-function nil))
+      (validate-method-next-syntax (cddr source))
+      (let* ((name (fresh-name build "DIRECT-METHOD"))
+             (next-expr (when next-methods
+                          (emit-direct-effective-source
+                           build generic `(call-method ,(first next-methods) ,(rest next-methods)))))
+             (next-fn (when (and next-methods (typep (first next-methods) 'closer-mop:method))
+                        (emitted-direct-method-function build generic (first next-methods) (rest next-methods)))))
+        (when (and next-methods (null next-expr))
+          (return-from emitted-direct-method-function nil))
+        (setf (gethash key *method-source-cache*) name)
+        (multiple-value-bind (qualifiers lambda-list body) (method-parts source)
+          (declare (ignore qualifiers))
+          (multiple-value-bind (declarations executable) (body-parts body)
+            (setf declarations (remove-if #'stringp declarations))
+            (let* ((ordinary (permissive-method-lambda-list (ordinary-method-lambda-list lambda-list)))
+                   (walked
+                     (walk-source-form
+                      `(lambda ,ordinary ,@declarations
+                         ,(source-block-form generic executable))
+                      nil
+                      (lambda (node context environment)
+                        (declare (ignore environment))
+                        (if (and (eq context :eval) (consp node))
+                            (cond
+                              ((eq (first node) 'next-method-p)
+                               (not (null next-methods)))
+                              ((eq (first node) 'call-next-method)
+                               (cond
+                                 ((null next-methods)
+                                  (no-next-method-form generic (if (rest node) (cons 'list (rest node)) nil)))
+                                 ((null (rest node))
+                                  next-expr)
+                                 (next-fn
+                                  (cons next-fn (rest node)))
+                                 (t (return-from emitted-direct-method-function nil))))
+                              (t node))
+                            node))))
+                   (rewritten (rewrite-form build walked :closed)))
+              (push `(defun ,name ,@(rest rewritten)) (build-direct-methods build))
+              name)))))))
+
+(defun emit-direct-effective-source (build generic effective)
+  "Build a direct-call effective-method form for &KEY configured specialization, or NIL if unsupported."
+  (let ((direct-op (closed-name build '%direct-call)))
+    (labels ((walk (form)
+               (cond ((atom form)
+                      (when (typep form 'closer-mop:metaobject)
+                        (return-from emit-direct-effective-source nil))
+                      form)
+                     ((eq (first form) 'quote)
+                      (when (typep (second form) 'closer-mop:metaobject)
+                        (return-from emit-direct-effective-source nil))
+                      form)
+                     ((eq (first form) 'macrolet)
+                      (cons 'locally (mapcar #'walk (cddr form))))
+                     ((eq (first form) 'call-method)
+                      (let ((method (second form)) (next (third form)))
+                        (if (and (consp method) (eq (first method) 'make-method))
+                            (walk (second method))
+                            (let ((fn (emitted-direct-method-function build generic method next)))
+                              (unless fn (return-from emit-direct-effective-source nil))
+                              (list direct-op (list 'quote fn))))))
+                     (t (mapcar #'walk form)))))
+      (rewrite-form build (walk (normalize-effective-source effective)) :closed))))
+
 (defun emit-effective-source (build generic effective abi)
   "Replace MOP method leaves with ordinary calls; return emitted source."
   (labels ((walk (form)

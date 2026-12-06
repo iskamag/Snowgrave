@@ -2,6 +2,9 @@
 
 ;;; Resolve owned calls, method cells, and physical slots before compilation.
 
+(defvar *direct-forward-args* nil)
+(defvar *direct-forward-facts* nil)
+
 (defun specialize-owned-call (configuration name arguments facts)
   (when (some (lambda (fact) (let ((callable (fact-callable fact)))
                                (and callable (not (function-name-p callable))))) facts)
@@ -36,8 +39,10 @@
       ;; conservative result fact; it does not run a field/state fixed point.
       (setf (gethash key table) item)
       (multiple-value-bind (body fact)
-          (specialize-lambda-call configuration (cddr definition) parameters facts (make-lexical-facts)
-                                  (if (consp name) (second name) name))
+          (let ((*direct-forward-args* parameters)
+                (*direct-forward-facts* facts))
+            (specialize-lambda-call configuration (cddr definition) parameters facts (make-lexical-facts)
+                                    (if (consp name) (second name) name)))
         (when (and (fact-callable fact) (not (function-name-p (fact-callable fact))))
           (unsupported :configuration-indirect-call "An escaping lexical closure needs explicit capture conversion."))
         (setf (specialization-fact item) fact
@@ -65,30 +70,62 @@
 (defun specialize-generic-call (configuration plan arguments facts environment)
   (let* ((required (generic-plan-required plan)) (supplied (- (length arguments) required))
          (indices '(0)))
-    (unless (and (not (generic-plan-variable-tail plan)) (<= 0 supplied (generic-plan-optional plan)))
-      (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix." (generic-plan-source plan)))
-    (loop for axis in (generic-plan-axes plan) for fact in facts
-          do (setf indices (loop for prefix in indices append
-                            (loop for coordinate in (configured-axis-indices axis (fact-type fact))
-                                  collect (+ (* prefix (length axis)) coordinate)))))
-    (let* ((clauses (remove-duplicates
-                     (mapcar (lambda (index)
-                               (find-if (lambda (clause) (member index (generic-clause-indices clause))) (generic-plan-clauses plan))) indices)))
-           (clause (first clauses)))
-      (unless (and clause (= (length clauses) 1))
-        (unsupported :configuration-dispatch "Unresolved method selection for ~S with ~S."
-                     (generic-plan-source plan) (mapcar #'fact-type facts)))
-      (specialize-lambda-call
-       configuration
-       (list (append (generic-plan-arguments plan)
-                     (when (generic-plan-optional-count plan) (list (generic-plan-optional-count plan)))
-                     (list (generic-plan-overflow plan)))
-             (canonical-source (cons 'progn (generic-clause-body clause))))
-       (append arguments (make-list (- (+ required (generic-plan-optional plan)) (length arguments)))
-               (when (generic-plan-optional-count plan) (list supplied)) (list nil))
-       (append facts (loop repeat (- (+ required (generic-plan-optional plan)) (length facts)) collect (literal-fact nil))
-               (when (generic-plan-optional-count plan) (list (literal-fact supplied))) (list (literal-fact nil)))
-       environment))))
+    (cond
+      ((generic-plan-variable-tail plan)
+       (when (< supplied 0)
+         (unsupported :configuration-arity "Too few arguments for configured generic ~S." (generic-plan-source plan)))
+       (loop for axis in (generic-plan-axes plan) for fact in facts
+             do (setf indices (loop for prefix in indices append
+                               (loop for coordinate in (configured-axis-indices axis (fact-type fact))
+                                     collect (+ (* prefix (length axis)) coordinate)))))
+       (let* ((clauses (remove-duplicates
+                        (mapcar (lambda (index)
+                                  (find-if (lambda (clause) (member index (generic-clause-indices clause)))
+                                           (generic-plan-clauses plan)))
+                                indices)))
+              (clause (first clauses)))
+         (unless (and clause (= (length clauses) 1))
+           (unsupported :configuration-dispatch "Unresolved method selection for ~S with ~S."
+                        (generic-plan-source plan) (mapcar #'fact-type facts)))
+         (unless (generic-clause-direct-body clause)
+           (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix."
+                        (generic-plan-source plan)))
+         (let ((temporaries (loop repeat (length arguments) collect (gensym "ACTUAL"))))
+           (multiple-value-bind (body fact)
+               (let ((*direct-forward-args* temporaries)
+                     (*direct-forward-facts* facts))
+                 (specialize-form configuration
+                                  (canonical-source (cons 'progn (generic-clause-direct-body clause)))
+                                  environment))
+             (values `(let ,(mapcar #'list temporaries arguments)
+                        ,@(when temporaries `((declare (ignorable ,@temporaries))))
+                        ,body)
+                     fact)))))
+      (t
+       (unless (<= 0 supplied (generic-plan-optional plan))
+         (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix." (generic-plan-source plan)))
+       (loop for axis in (generic-plan-axes plan) for fact in facts
+             do (setf indices (loop for prefix in indices append
+                               (loop for coordinate in (configured-axis-indices axis (fact-type fact))
+                                     collect (+ (* prefix (length axis)) coordinate)))))
+       (let* ((clauses (remove-duplicates
+                        (mapcar (lambda (index)
+                                  (find-if (lambda (clause) (member index (generic-clause-indices clause))) (generic-plan-clauses plan))) indices)))
+              (clause (first clauses)))
+         (unless (and clause (= (length clauses) 1))
+           (unsupported :configuration-dispatch "Unresolved method selection for ~S with ~S."
+                        (generic-plan-source plan) (mapcar #'fact-type facts)))
+         (specialize-lambda-call
+          configuration
+          (list (append (generic-plan-arguments plan)
+                        (when (generic-plan-optional-count plan) (list (generic-plan-optional-count plan)))
+                        (list (generic-plan-overflow plan)))
+                (canonical-source (cons 'progn (generic-clause-body clause))))
+          (append arguments (make-list (- (+ required (generic-plan-optional plan)) (length arguments)))
+                  (when (generic-plan-optional-count plan) (list supplied)) (list nil))
+          (append facts (loop repeat (- (+ required (generic-plan-optional plan)) (length facts)) collect (literal-fact nil))
+                  (when (generic-plan-optional-count plan) (list (literal-fact supplied))) (list (literal-fact nil)))
+          environment))))))
 
 (defun specialize-slot-call (configuration plan arguments facts environment)
   (let* ((object-index (if (eq (slot-plan-operation plan) :write) 1 0))
