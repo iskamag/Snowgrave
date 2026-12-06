@@ -41,7 +41,8 @@
                     collect (make-dispatch-cut :kind :native :type (cl:class-name (first tail)) :class (first tail)
                                        :excluded (mapcar #'cl:class-name (subseq native 0 index))))
               (list (make-dispatch-cut :kind :other :type t :class (find-class t)
-                                       :excluded (mapcar #'cl:class-name native)))))))
+                                       :excluded (append (mapcar #'dispatch-cut-type relevant-records)
+                                                         (mapcar #'cl:class-name native))))))))
 
 (defun axis-cut-test (build cut value)
   (case (dispatch-cut-kind cut)
@@ -56,10 +57,14 @@
                  (not (or ,@(mapcar (lambda (name) `(typep ,value ',name)) excluded))))
            `(typep ,value ',(dispatch-cut-type cut)))))
     (otherwise
-     `(and (not (or ,@(mapcar (lambda (name) (closed-exact-class-test build name value))
-                              (build-classes build))))
-           ,@(when (dispatch-cut-excluded cut) `((not (or ,@(mapcar (lambda (name) `(typep ,value ',name))
-                                                    (dispatch-cut-excluded cut))))))))))
+     (let ((excluded (dispatch-cut-excluded cut)))
+       (if excluded
+           `(not (or ,@(mapcar (lambda (name)
+                                 (if (source-class-p build name)
+                                     (closed-exact-class-test build name value)
+                                     `(typep ,value ',name)))
+                               excluded)))
+           t)))))
 
 (defun method-cartesian-product (axes)
   (if (null axes) (list nil)

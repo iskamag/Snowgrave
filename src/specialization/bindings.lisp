@@ -18,7 +18,14 @@
               (dolist (name (cddr spec))
                 (let* ((binding (env-lookup inner name))
                        (old (and binding (env-binding-fact binding)))
-                       (new (if old (copy-fact old) (make-fact))))
+                       (specialp (special-variable-p configuration name))
+                       ;; Free or globally special variables must stay :nonlinear
+                       ;; so branch narrowing cannot assume they stay unchanged across calls.
+                       (new (cond ((or (null old) specialp)
+                                   (make-fact :type (if old (fact-type old) t)
+                                              :mutable :nonlinear
+                                              :declared-type (if old (fact-declared-type old) t)))
+                                  (t (copy-fact old)))))
                   ;; A method specializer is an upper bound, not a reason to
                   ;; forget a more precise configured receiver or role type.
                   (setf (fact-type new) (refined-fact-type new (second spec))
@@ -32,25 +39,60 @@
       (env-sync-outer environment inner assigned)
       (values (append prefix (nreverse result)) fact))))
 
+(defun specialize-clause-lambda-list (configuration lambda-list environment &key (default-type t))
+  (let ((inner (widen-linear-bindings environment)) (result nil) (mode :required))
+    (dolist (item lambda-list)
+      (cond
+        ((member item lambda-list-keywords)
+         (setf mode item)
+         (push item result))
+        ((eq mode :required)
+         (unless (symbolp item)
+           (unsupported :configuration-lambda-list "Unsupported clause parameter ~S." item))
+         (push item result)
+         (env-bind inner item (make-fact :type default-type :mutable :nonlinear)))
+        ((eq mode '&rest)
+         (unless (symbolp item)
+           (unsupported :configuration-lambda-list "Unsupported &REST parameter ~S." item))
+         (push item result)
+         (env-bind inner item (make-fact :type 'list :mutable :nonlinear)))
+        ((member mode '(&optional &aux))
+         (let* ((name (if (consp item) (first item) item))
+                (init-present (and (consp item) (consp (rest item))))
+                (supplied (and (consp item) (third item))))
+           (unless (symbolp name)
+             (unsupported :configuration-lambda-list "Unsupported clause parameter ~S." item))
+           (push (if init-present
+                     (list* name (specialize-form configuration (second item) inner) (cddr item))
+                     item)
+                 result)
+           (env-bind inner name (make-fact :mutable :nonlinear))
+           (when supplied
+             (env-bind inner supplied (make-fact :type 'boolean :mutable :nonlinear)))))
+        ((eq mode '&key)
+         (let* ((spec (if (consp item) (first item) item))
+                (name (if (consp spec) (second spec) spec))
+                (init-present (and (consp item) (consp (rest item))))
+                (supplied (and (consp item) (third item))))
+           (unless (symbolp name)
+             (unsupported :configuration-lambda-list "Unsupported &KEY parameter ~S." item))
+           (push (if init-present
+                     (list* spec (specialize-form configuration (second item) inner) (cddr item))
+                     item)
+                 result)
+           (env-bind inner name (make-fact :mutable :nonlinear))
+           (when supplied
+             (env-bind inner supplied (make-fact :type 'boolean :mutable :nonlinear)))))
+        (t (unsupported :configuration-lambda-list "Unsupported clause lambda list ~S." lambda-list))))
+    (values (nreverse result) inner)))
+
 (defun specialize-lambda-source (configuration form environment)
-  ;; Used for MULTIPLE-VALUE-BIND's ordinary lambda: the host retains its
-  ;; variable value count, while component facts in the surrounding scope stay
-  ;; available. Its result parameters begin unknown, never sampled from data.
-  (let ((inner (copy-lexical-facts environment)) (lambda-list nil) (mode :required))
-    (dolist (item (second form))
-      (if (member item lambda-list-keywords)
-          (progn (setf mode item) (push item lambda-list))
-          (let ((name (if (consp item) (first item) item)))
-            (unless (symbolp name)
-              (unsupported :configuration-lambda-list "Unsupported multiple-value lambda list."))
-            (push (if (consp item)
-                      (list* name (specialize-form configuration (second item) inner) (cddr item)) item)
-                  lambda-list)
-            (env-bind inner name (make-fact :type (if (eq mode '&rest) 'list t) :mutable :nonlinear))
-            (when (and (consp item) (third item))
-              (env-bind inner (third item) (make-fact :type 'boolean :mutable :nonlinear))))))
+  ;; Used for MULTIPLE-VALUE-BIND/HANDLER-BIND/RESTART-BIND ordinary lambdas:
+  ;; the host retains its value count while immutable component facts stay available.
+  (multiple-value-bind (lambda-list inner)
+      (specialize-clause-lambda-list configuration (second form) environment)
     (multiple-value-bind (body fact) (specialize-body configuration (cddr form) inner)
-      (values `(lambda ,(nreverse lambda-list) ,@body) fact))))
+      (values `(lambda ,lambda-list ,@body) fact))))
 
 (defun specialize-lambda-call (configuration definition arguments facts environment &optional block-name)
   ;; Bind the supplied prefix before defaults, with the ordinary method lambda
@@ -58,7 +100,7 @@
   (let* ((lambda-list (first definition)) (body (rest definition)) (bindings nil)
          (temporaries (loop repeat (length arguments) collect (gensym "ACTUAL")))
          (inner (copy-lexical-facts environment)) (mode :required) (remaining temporaries) (values facts)
-         (key-pairs nil) (accepted-keys nil) (allow-other-keys nil) (key-section-p nil)
+         (key-pairs nil) (consumed-pairs nil) (accepted-keys nil) (allow-other-keys nil) (key-section-p nil)
          (init-forms (loop for item in lambda-list
                            when (and (consp item) (consp (rest item))) collect (second item)))
          (executable (nth-value 1 (body-parts body)))
@@ -70,7 +112,8 @@
                  (audit-callable-transfer configuration fact 'mutable-binding))
                (push (list name form) bindings)
                (env-bind inner name
-                         (cond ((member name nonlinear) (make-fact :mutable :nonlinear))
+                         (cond ((or (member name nonlinear) (special-variable-p configuration name))
+                                (make-fact :mutable :nonlinear))
                                ((member name assigned) (make-fact :type (fact-type fact) :mutable :linear))
                                (t (copy-immutable-fact fact)))))
              (enter-keys ()
@@ -88,16 +131,22 @@
                      key-section-p t))
              (validate-keys ()
                (when key-section-p
-                 (let ((explicit-allow (find :allow-other-keys key-pairs :key #'first :test #'eq)))
-                   (when (and explicit-allow (not (fact-known (third explicit-allow))))
-                     (unsupported :configuration-lambda-list
-                                  "Configured :ALLOW-OTHER-KEYS requires a compile-time known boolean."))
-                   (unless (or allow-other-keys (and explicit-allow (fact-value (third explicit-allow))))
-                     (dolist (pair key-pairs)
-                       (unless (or (eq (first pair) :allow-other-keys)
-                                   (member (first pair) accepted-keys :test #'eq))
-                         (unsupported :configuration-arity
-                                      "Unknown configured keyword argument ~S." (first pair))))))
+                 (unless allow-other-keys
+                   (let ((explicit-allow (find :allow-other-keys key-pairs :key #'first :test #'eq)))
+                     (when (and explicit-allow (not (fact-known (third explicit-allow))))
+                       (unsupported :configuration-lambda-list
+                                    "Configured :ALLOW-OTHER-KEYS requires a compile-time known boolean."))
+                     (unless (and explicit-allow (fact-value (third explicit-allow)))
+                       (dolist (pair key-pairs)
+                         (unless (or (eq (first pair) :allow-other-keys)
+                                     (member (first pair) accepted-keys :test #'eq))
+                           (unsupported :configuration-arity
+                                        "Unknown configured keyword argument ~S." (first pair)))))))
+                 ;; Audit unused or duplicate keyword values so unspecialized owned
+                 ;; callables cannot escape into the emitted LET wrapper.
+                 (dolist (pair key-pairs)
+                   (unless (member pair consumed-pairs :test #'eq)
+                     (audit-callable-transfer configuration (third pair) 'unused-keyword)))
                  (setf key-section-p nil))))
       (dolist (item lambda-list)
         (cond ((member item lambda-list-keywords)
@@ -134,7 +183,8 @@
                       (match (find key-name key-pairs :key #'first :test #'eq)))
                  (push key-name accepted-keys)
                  (if match
-                     (bind name (second match) (third match))
+                     (progn (push match consumed-pairs)
+                            (bind name (second match) (third match)))
                      (multiple-value-bind (new fact) (specialize-form configuration default inner)
                        (bind name new fact)))
                  (when supplied (bind supplied (not (null match)) (literal-fact (not (null match)))))))
@@ -146,6 +196,7 @@
         (multiple-value-bind (prefix executable) (body-parts new)
           (setf prefix (remove-if #'stringp prefix))
           (values `(let ,(mapcar #'list temporaries arguments)
+                     ,@(when temporaries `((declare (ignorable ,@temporaries))))
                      (let* ,(nreverse bindings) ,@prefix
                        ,@(if block-name (list `(block ,block-name ,@executable)) executable))) fact))))))
 

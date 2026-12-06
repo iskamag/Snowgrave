@@ -117,12 +117,25 @@
   (multiple-value-bind (unit package)
       (make-fixture
        :declaim-and-destructuring
-       "((declaim (optimize (safety 1))
-                   (inline add-pair)
+       "((defclass node () ((v :type fixnum :initarg :v :initform 0 :reader node-v)))
+          (declaim (inline add-pair)
                    (notinline scale-pair)
-                   (ftype (function (fixnum fixnum) fixnum) add-pair))
+                   (ftype (function (fixnum fixnum) fixnum) add-pair)
+                   (ftype (function (node) fixnum) read-node)
+                   (ftype (function ((or null node)) fixnum) read-maybe-node))
           (defun add-pair (a b) (+ a b))
           (defun scale-pair (n k) (* n k))
+          (defun read-node (n)
+            (declare (node n))
+            \"Interleaved docstring.\"
+            (declare (ignorable n))
+            (node-v n))
+          (defun read-maybe-node (n)
+            (if n (read-node n) 0))
+          (defun make-node-val (n)
+            (+ (read-node (make-instance 'node :v n))
+               (read-maybe-node nil)))
+          (defun dflt () 42)
           (defun unpack-fixed (pair)
             (destructuring-bind (a b) pair
               (add-pair a b)))
@@ -131,22 +144,81 @@
               (scale-pair head (length tail))))
           (defun unpack-key (items)
             (destructuring-bind (tag &key (step 1) &allow-other-keys) items
-              (list tag (+ step 10)))))"
-       "(unpack-fixed unpack-rest unpack-key)"
-       "((unpack-fixed (list)) (unpack-rest (list)) (unpack-key (list)))"
-       "()")
+              (list tag (+ step 10))))
+          (defun unpack-key-strict (items)
+            (destructuring-bind (a &key (b 0)) items
+              (list a b)))
+          (defun unpack-key-supplied (items)
+            (destructuring-bind (&key (a (dflt) ap) ((:k c) 9 cp)) items
+              (list a ap c cp))))"
+       "(make-node-val unpack-fixed unpack-rest unpack-key unpack-key-strict unpack-key-supplied)"
+       "((make-node-val (fixnum)) (unpack-fixed (list)) (unpack-rest (list))
+          (unpack-key (list)) (unpack-key-strict (list)) (unpack-key-supplied (list)))"
+       "(node-v)")
+    (compare-entry unit package "MAKE-NODE-VAL" '(7) '((7) nil))
     (compare-entry unit package "UNPACK-FIXED" '((3 4)) '((7) nil))
     (compare-entry unit package "UNPACK-REST" '((5 a b c)) '((15) nil))
     (compare-entry unit package "UNPACK-KEY" '((:ok :step 7 :extra 99)) '(((:ok 17)) nil))
     (compare-entry unit package "UNPACK-KEY" '((:default)) '(((:default 11)) nil))
+    (compare-entry unit package "UNPACK-KEY-SUPPLIED" '(()) '(((42 nil 9 nil)) nil))
+    (compare-entry unit package "UNPACK-KEY-SUPPLIED" '((:a nil :k 3)) '(((nil t 3 t)) nil))
     (check-signals (error)
       (funcall (snowgrave:unit-function unit (find-symbol "UNPACK-FIXED" package)) '(1))
       "DESTRUCTURING-BIND accepted an under-length list")
     (check-signals (error)
       (funcall (snowgrave:unit-function unit (find-symbol "UNPACK-FIXED" package)) '(1 2 3))
-      "DESTRUCTURING-BIND accepted an over-length list"))
-  (check-signals (snowgrave:snowgrave-error :definition)
-    (make-fixture :unsupported-declaim
-                  "((declaim (special *x*)) (defun entry () 1))"
-                  "(entry)" "((entry ()))" "()")
-    "Unsupported DECLAIM specifier bypassed admission"))
+      "DESTRUCTURING-BIND accepted an over-length list")
+    ;; ANSI CL 3.4.1.4.1: leftmost :ALLOW-OTHER-KEYS pair takes precedence.
+    (check-signals (error)
+      (funcall (snowgrave:unit-function unit (find-symbol "UNPACK-KEY-STRICT" package))
+               '(1 :allow-other-keys nil :allow-other-keys t :bogus 2))
+      "DESTRUCTURING-BIND ignored leftmost :ALLOW-OTHER-KEYS NIL"))
+  (labels ((close-only (tag source)
+             (let* ((number (incf *fixture-sequence*))
+                    (package (make-package (format nil "SNOWGRAVE.CORE.FIXTURE.~D" number)
+                                           :use '("COMMON-LISP")))
+                    (forms (fixture-read package source)))
+               (snowgrave:close-source-unit
+                (list :forms forms)
+                :unit-name (list :core tag number)
+                :closed-classes nil
+                :closed-generics nil
+                :universe nil
+                :entries (fixture-read package "(entry)")
+                :external-domains (fixture-read package "((entry ()))")))))
+    (check-signals (snowgrave:snowgrave-error :definition)
+      (close-only :unsupported-declaim
+                  "((declaim (special *x*)) (defun entry () 1))")
+      "Unsupported DECLAIM specifier bypassed admission")
+    (check-signals (snowgrave:snowgrave-error :definition)
+      (close-only :unowned-declaim
+                  "((declaim (ftype (function (cons) fixnum) cl:car)) (defun entry () 1))")
+      "DECLAIM targeting non-owned CL function bypassed admission")
+    (check-signals (snowgrave:snowgrave-error :definition)
+      (close-only :malformed-optimize-declaim
+                  "((declaim (optimize (speed))) (defun entry () 1))")
+      "Malformed DECLAIM OPTIMIZE specifier bypassed admission")
+    ;; Top-level (DECLAIM (OPTIMIZE ...)) must never mutate host global compiler policy.
+    #+sbcl
+    (let ((safety-before (sb-c::policy-quality sb-c::*policy* 'safety))
+          (debug-before (sb-c::policy-quality sb-c::*policy* 'debug)))
+      (close-only :optimize-no-leak-ok
+                  "((declaim (optimize (safety 0) (debug 0))) (defun entry () 1))")
+      (check (and (= safety-before (sb-c::policy-quality sb-c::*policy* 'safety))
+                  (= debug-before (sb-c::policy-quality sb-c::*policy* 'debug)))
+             "DECLAIM OPTIMIZE leaked into host SBCL global policy on close")
+      (check-signals (snowgrave:snowgrave-error :open-operation)
+        (close-only :optimize-no-leak-fail
+                    "((declaim (optimize (safety 0) (debug 0))) (defun entry () (eval 1)))")
+        "EVAL unit failed to signal :open-operation")
+      (check (and (= safety-before (sb-c::policy-quality sb-c::*policy* 'safety))
+                  (= debug-before (sb-c::policy-quality sb-c::*policy* 'debug)))
+             "DECLAIM OPTIMIZE leaked into host SBCL global policy on failed close"))
+    #+ccl
+    (let ((safety-before ccl::*nx-safety*)
+          (debug-before ccl::*nx-debug*))
+      (close-only :optimize-no-leak-ok
+                  "((declaim (optimize (safety 0) (debug 0))) (defun entry () 1))")
+      (check (and (= safety-before ccl::*nx-safety*)
+                  (= debug-before ccl::*nx-debug*))
+             "DECLAIM OPTIMIZE leaked into host CCL global policy"))))

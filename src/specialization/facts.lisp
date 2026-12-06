@@ -22,6 +22,40 @@
           (fact-declared-type copy) t)
     copy))
 
+(defun widen-linear-bindings (environment)
+  (make-lexical-facts
+   :functions (env-functions environment)
+   :variables (loop for binding in (env-variables environment)
+                    for fact = (env-binding-fact binding)
+                    collect (if (eq (fact-mutable fact) :linear)
+                                (let ((declared (fact-declared-type fact)))
+                                  (make-env-binding
+                                   :name (env-binding-name binding)
+                                   :id (env-binding-id binding)
+                                   :fact (make-fact :type declared
+                                                    :mutable :nonlinear
+                                                    :declared-type declared)))
+                                binding))))
+
+(defun primary-values-type (type)
+  (if (and (consp type) (eq (first type) 'values))
+      (let ((parts (rest type)))
+        (cond ((null parts) 'null)
+              ((eq (first parts) '&optional)
+               (let ((opt (second parts)))
+                 (if (or (null opt) (member opt lambda-list-keywords) (eq opt '*))
+                     t
+                     (type-union opt 'null))))
+              ((eq (first parts) '&rest)
+               (let ((rest-type (second parts)))
+                 (if (or (null rest-type) (eq rest-type '*))
+                     t
+                     (type-union rest-type 'null))))
+              ((or (member (first parts) lambda-list-keywords) (eq (first parts) '*))
+               t)
+              (t (first parts))))
+      type))
+
 (defun type-subtract (type excluded)
   (cond ((subtypep type excluded) nil)
         ((and (consp type) (eq (first type) 'or))
@@ -248,7 +282,9 @@
                    ((the return-from)
                     (walk (third node)))
                    (check-type
-                    (walk (second node)))
+                    (if (symbolp (second node))
+                        (pushnew (second node) names)
+                        (walk (second node))))
                    (assert
                     (walk (second node))
                     (walk-list (cdddr node)))
@@ -257,6 +293,10 @@
                     (walk-list (rest node)))))))
       (walk form))
     names))
+
+(defun special-variable-p (configuration name)
+  (or (not (null (member name (unit-plan-special-variables (configuration-plan configuration)) :test #'eq)))
+      (eq (cl-environments:variable-information name nil) :special)))
 
 (defun nonlinear-unstable-variables (configuration form body)
   (append (nonlinear-assigned-variables form) (declared-special-variables body)

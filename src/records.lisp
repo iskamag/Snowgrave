@@ -198,6 +198,20 @@
           ((subtypep type 'number) (values 0 '(eql 0)))
           (t (values nil 'null)))))
 
+(defun storage-mentions-record-type-p (build type &optional seen)
+  (cond ((symbolp type)
+         (or (not (null (member type (build-classes build) :test #'eq)))
+             (and (source-type-p build type)
+                  (not (member type seen :test #'eq))
+                  (let ((def (find-if (lambda (form)
+                                        (and (eq (first form) 'deftype) (eq (second form) type)))
+                                      (build-forms build))))
+                    (and def (storage-mentions-record-type-p build (cdddr def) (cons type seen)))))))
+        ((consp type)
+         (or (storage-mentions-record-type-p build (car type) seen)
+             (storage-mentions-record-type-p build (cdr type) seen)))
+        (t nil)))
+
 (defun prepare-record-storage (build slot)
   ;; The logical declaration constrains bound values. Physical storage also
   ;; holds an inert value while unbound: numeric zero preserves raw storage,
@@ -214,7 +228,7 @@
             ;; slot storage T avoids forward-reference unknown-type blowup in
             ;; DEFSTRUCT while retaining exact write checks and post-DEFSTRUCT
             ;; read THE declarations in RECORD-SLOT-BODY.
-            (cond ((record-type-mentioned-p build type) t)
+            (cond ((storage-mentions-record-type-p build type) t)
                   ((subtypep placeholder-type open-type) closed-type)
                   (t `(or ,closed-type ,placeholder-type)))))))
 

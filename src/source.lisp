@@ -1,10 +1,15 @@
 (in-package #:snowgrave)
 
 (defun body-parts (body)
-  (let ((prefix nil))
-    (when (and (stringp (first body)) (rest body)) (push (pop body) prefix))
-    (loop while (and (consp (first body)) (eq (caar body) 'declare))
-          do (push (pop body) prefix))
+  (let ((prefix nil) (doc-seen nil))
+    (loop
+      (cond
+        ((and (consp (first body)) (eq (caar body) 'declare))
+         (push (pop body) prefix))
+        ((and (not doc-seen) (stringp (first body)) (rest body))
+         (setf doc-seen t)
+         (push (pop body) prefix))
+        (t (return))))
     (values (nreverse prefix) body)))
 
 (defun read-source (source)
@@ -48,21 +53,29 @@
                        option))
                  options))))
 
+(defparameter *standard-optimize-qualities*
+  '(speed safety debug space compilation-speed))
+
+(defun valid-optimize-spec-item-p (item)
+  (or (member item *standard-optimize-qualities* :test #'eq)
+      (and (consp item)
+           (member (first item) *standard-optimize-qualities* :test #'eq)
+           (consp (cdr item))
+           (null (cddr item))
+           (typep (second item) '(integer 0 3)))))
+
 (defun validate-declaim-form (form)
-  (unless (rest form)
-    (unsupported :definition "Empty DECLAIM form ~S." form))
+  (unless (and (listp form) (ignore-errors (list-length form)) (rest form))
+    (unsupported :definition "Empty or improper DECLAIM form ~S." form))
   (dolist (spec (rest form))
-    (unless (consp spec)
+    (unless (and (consp spec) (ignore-errors (list-length spec)))
       (unsupported :definition "Invalid DECLAIM specifier ~S." spec))
     (case (first spec)
       ((inline notinline)
-       (unless (every #'function-name-p (rest spec))
+       (unless (and (rest spec) (every #'function-name-p (rest spec)))
          (unsupported :definition "Invalid DECLAIM ~S specifier ~S." (first spec) spec)))
       (optimize
-       (unless (every (lambda (item)
-                        (or (symbolp item)
-                            (and (consp item) (symbolp (first item)) (null (cddr item)))))
-                      (rest spec))
+       (unless (every #'valid-optimize-spec-item-p (rest spec))
          (unsupported :definition "Invalid DECLAIM OPTIMIZE specifier ~S." spec)))
       (ftype
        (unless (and (>= (length spec) 3) (every #'function-name-p (cddr spec)))
@@ -70,28 +83,61 @@
       (otherwise
        (unsupported :definition "Unsupported DECLAIM specifier ~S." spec)))))
 
+(defun declaim-owned-name-p (build name)
+  (or (member name (build-functions build) :test #'equal)
+      (member name (build-generics build) :test #'equal)
+      (member name (build-condition-accessors build) :test #'equal)))
+
+(defun validate-declaim-targets (build)
+  (dolist (form (build-forms build))
+    (when (eq (first form) 'declaim)
+      (dolist (spec (rest form))
+        (case (first spec)
+          ((inline notinline)
+           (dolist (name (rest spec))
+             (unless (declaim-owned-name-p build name)
+               (unsupported :definition "DECLAIM ~S target ~S is not source-owned." (first spec) name))))
+          (ftype
+           (dolist (name (cddr spec))
+             (unless (declaim-owned-name-p build name)
+               (unsupported :definition "DECLAIM FTYPE target ~S is not source-owned." name)))))))))
+
+(defun build-optimize-declarations (build)
+  ;; Scope top-level (DECLAIM (OPTIMIZE ...)) lexically onto owned definitions
+  ;; so closing never mutates the host Lisp's global compiler policy.
+  (let ((specs nil))
+    (dolist (form (build-forms build))
+      (when (eq (first form) 'declaim)
+        (dolist (spec (rest form))
+          (when (eq (first spec) 'optimize)
+            (push spec specs)))))
+    (when specs
+      (list (cons 'declare (nreverse specs))))))
+
 (defun rewrite-declaim-name (build name phase)
-  (if (or (member name (build-functions build) :test #'equal)
-          (member name (build-generics build) :test #'equal)
-          (member name (build-condition-accessors build) :test #'equal))
-      (mapped-name build name phase)
-      name))
+  (unless (declaim-owned-name-p build name)
+    (unsupported :definition "DECLAIM target ~S is not source-owned." name))
+  (mapped-name build name phase))
 
 (defun rewrite-declaim-definition (build form phase)
-  (cons 'declaim
-        (mapcar (lambda (spec)
-                  (case (first spec)
-                    ((inline notinline)
-                     (cons (first spec)
-                           (mapcar (lambda (name) (rewrite-declaim-name build name phase))
-                                   (rest spec))))
-                    (ftype
-                     (list* 'ftype (rewrite-type build (second spec) phase)
-                            (mapcar (lambda (name) (rewrite-declaim-name build name phase))
-                                    (cddr spec))))
-                    (optimize spec)
-                    (otherwise (unsupported :definition "Unsupported DECLAIM specifier ~S." spec))))
-                (rest form))))
+  (let ((specs nil))
+    (dolist (spec (rest form))
+      (case (first spec)
+        ((inline notinline)
+         (push (cons (first spec)
+                     (mapcar (lambda (name) (rewrite-declaim-name build name phase))
+                             (rest spec)))
+               specs))
+        (ftype
+         (push (list* 'ftype (rewrite-type build (second spec) phase)
+                      (mapcar (lambda (name) (rewrite-declaim-name build name phase))
+                              (cddr spec)))
+               specs))
+        ;; OPTIMIZE is scoped lexically onto emitted definitions (BUILD-OPTIMIZE-DECLARATIONS).
+        (optimize nil)
+        (otherwise (unsupported :definition "Unsupported DECLAIM specifier ~S." spec))))
+    (when specs
+      (cons 'declaim (nreverse specs)))))
 
 (defun index-source (build)
   (let ((forms (build-forms build)))
@@ -265,12 +311,18 @@
                            (if (and (consp item) (source-class-p build (second item)))
                                (list (first item) (open-name build (second item))) item)) lambda-list)
               ,@(cddr (rewrite-form build `(lambda ,(ordinary-method-lambda-list lambda-list)
+                                             ,@(build-optimize-declarations build)
                                              ,@prefix
                                              ,(source-block-form name executable))
                                     :open)))))))
     (defun
-     (let ((lambda-form (rewrite-form build (cons 'lambda (cddr form)) :open)))
-       (list* 'defun (open-name build (second form)) (rest lambda-form))))
+     (multiple-value-bind (prefix executable) (body-parts (cdddr form))
+       (let ((lambda-form (rewrite-form build `(lambda ,(third form)
+                                                 ,@(build-optimize-declarations build)
+                                                 ,@prefix
+                                                 ,@executable)
+                                        :open)))
+         (list* 'defun (open-name build (second form)) (rest lambda-form)))))
     ((defvar defparameter defconstant)
      (list* (first form) (open-name build (second form))
             (when (cddr form) (cons (rewrite-form build (third form) :open) (cdddr form)))))))

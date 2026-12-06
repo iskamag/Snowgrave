@@ -92,7 +92,15 @@
        (values `(assert ,(walk (second form))
                   ,(mapcar #'walk (third form)) ,@(mapcar #'walk (cdddr form))) t))
       (check-type
-       (values `(check-type ,(walk (second form)) ,(third form) ,@(cdddr form)) t)))))
+       (let ((place (second form)))
+         (values `(check-type ,(if (symbolp place)
+                                   (multiple-value-bind (replacement stop)
+                                       (funcall function place :set environment)
+                                     (declare (ignore stop))
+                                     replacement)
+                                   (walk place))
+                              ,(third form) ,@(cdddr form))
+                 t))))))
 
 (defun walk-source-form (form environment function)
   (labels ((visit (node env)

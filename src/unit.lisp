@@ -83,7 +83,8 @@
                               "~S must name the complete owned set ~S." key actual))))
     (dolist (entry (getf declaration :entries))
       (unless (member entry (build-functions build) :test #'equal)
-        (unsupported :entry "Entry ~S needs an owned ordinary definition." entry)))))
+        (unsupported :entry "Entry ~S needs an owned ordinary definition." entry)))
+    (validate-declaim-targets build)))
 
 (defun compile-open-cohort (build)
   (prepare-open-generics build)
@@ -113,6 +114,7 @@
     (emit-form build (condition-resolver-form build :closed)))
   (when (usage-needs-metadata-p (build-usage build)) (emit-metadata build))
   (when (usage-flag-p (build-usage build) 'equalp) (emit-observations build))
+  (emit-declaims build)
   (emit-generics build)
   (emit-functions build)
   (let ((literals (literal-definition build :closed))

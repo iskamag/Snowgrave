@@ -246,7 +246,8 @@
   ;; and invalid-slot diagnostics without cross-product CASE blowup.
   (let ((source
           (with-output-to-string (out)
-            (format out "((defclass node-a () ((peer :type (or null node-b) :initform nil :accessor node-peer)))")
+            (format out "((deftype maybe-b () '(or null node-b))")
+            (format out " (defclass node-a () ((peer :type maybe-b :initform nil :accessor node-peer)))")
             (format out " (defclass node-b () ((peer :type (or null node-a) :initform nil :accessor node-peer)))")
             (loop for i from 1 to 24 do
               (format out " (defclass extra-~D () ((tag :initform ~D :reader extra-tag)))" i i))

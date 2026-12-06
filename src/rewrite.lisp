@@ -52,22 +52,43 @@
              (t item)))
      lambda-list)))
 
+(defparameter *standard-declaration-identifiers*
+  '(special ignore ignorable dynamic-extent type ftype inline notinline optimize declaration))
+
 (defun rewrite-body-declarations (build body phase)
   (mapcar
    (lambda (form)
      (if (and (consp form) (eq (first form) 'declare))
          (cons 'declare
                (mapcar (lambda (spec)
-                         (case (first spec)
-                           ((special ignore ignorable dynamic-extent)
+                         (cond
+                           ((member (first spec) '(special ignore ignorable dynamic-extent))
                             (cons (first spec) (mapcar (lambda (name) (rewrite-variable-name build name phase)) (rest spec))))
-                           (type (list* 'type (rewrite-type build (second spec) phase)
-                                        (mapcar (lambda (name) (rewrite-variable-name build name phase)) (cddr spec))))
-                           (otherwise spec)))
+                           ((eq (first spec) 'type)
+                            (list* 'type (rewrite-type build (second spec) phase)
+                                   (mapcar (lambda (name) (rewrite-variable-name build name phase)) (cddr spec))))
+                           ((not (member (first spec) *standard-declaration-identifiers*))
+                            ;; ANSI CL 3.3.4 shorthand type declaration: (declare (type-spec var...))
+                            (list* 'type (rewrite-type build (first spec) phase)
+                                   (mapcar (lambda (name) (rewrite-variable-name build name phase)) (rest spec))))
+                           (t spec)))
                        (remove nil (mapcar (lambda (spec) (normalize-host-declaration (first spec) spec))
                                            (rest form)))))
          form))
    body))
+
+(defun rewrite-function-type-args (build args phase)
+  (if (or (eq args '*) (not (listp args)))
+      args
+      (let ((mode :required))
+        (mapcar (lambda (item)
+                  (cond ((member item lambda-list-keywords)
+                         (setf mode item) item)
+                        ((and (eq mode '&key) (consp item) (= (length item) 2))
+                         (list (first item) (rewrite-type build (second item) phase)))
+                        ((eq item '*) '*)
+                        (t (rewrite-type build item phase))))
+                args))))
 
 (defun rewrite-type (build type phase)
   (check-source-type type phase)
@@ -83,8 +104,31 @@
         ((consp type)
          (let ((head (first type)))
            (cond
-             ;; Value/predicate specifiers must NOT rewrite their value operands.
-             ((member head '(member eql satisfies)) type)
+             ;; Value specifiers must NOT rewrite their value operands.
+             ((member head '(member eql)) type)
+             ;; SATISFIES predicate may name an owned function.
+             ((eq head 'satisfies)
+              (let ((pred (second type)))
+                (if (and (symbolp pred)
+                         (or (member pred (build-functions build) :test #'equal)
+                             (member pred (build-generics build) :test #'equal)))
+                    `(satisfies ,(mapped-name build pred phase))
+                    type)))
+             ;; FUNCTION types: (function (arg-types...) [return-type])
+             ((eq head 'function)
+              (cond ((null (rest type)) type)
+                    ((null (cddr type))
+                     (list 'function (rewrite-function-type-args build (second type) phase)))
+                    (t (list 'function
+                             (rewrite-function-type-args build (second type) phase)
+                             (if (eq (third type) '*) '* (rewrite-type build (third type) phase))))))
+             ;; VALUES types: (values t1 ... [&optional ...] [&rest ...])
+             ((eq head 'values)
+              (cons 'values
+                    (mapcar (lambda (item)
+                              (cond ((member item '(&optional &rest &allow-other-keys *)) item)
+                                    (t (rewrite-type build item phase))))
+                            (rest type))))
              ;; Numeric range bounds are numbers or lists of numbers, never types.
              ((member head '(integer rational real float short-float single-float
                              double-float long-float signed-byte unsigned-byte mod))
