@@ -4,7 +4,7 @@
 ;;; retained unit plans contain source, names, types, and ordinary layout data.
 (defstruct unit-plan
   package generics special-variables entries slots accessor-functions slow-paths construction-functions layouts
-  function-sources direct-methods direct-call-op)
+  function-sources direct-methods direct-call-op record-typep-op)
 (defstruct generic-plan
   name source required optional variable-tail arguments optional-count overflow axes clauses)
 (defstruct generic-clause indices body direct-body)

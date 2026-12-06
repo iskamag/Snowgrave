@@ -22,6 +22,7 @@
     (portable-source-tests)
     (declaim-and-destructuring-tests)
     (dispatch-pruning-and-forward-slot-tests)
+    (dynamic-typep-tests)
     (control-tests)
     (binding-tests)
     (native-partition-tests)

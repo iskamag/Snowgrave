@@ -8,7 +8,7 @@
 (defstruct lambda-source form environment)
 
 (defstruct fact (type t) value known callable (owned-callable nil :type boolean)
-           (mutable nil) (declared-type t))
+           (mutable nil) (declared-type t) (refinement nil))
 
 (defstruct specialization name fact source)
 
@@ -19,7 +19,8 @@
 (defun copy-immutable-fact (fact)
   (let ((copy (copy-fact fact)))
     (setf (fact-mutable copy) nil
-          (fact-declared-type copy) t)
+          (fact-declared-type copy) t
+          (fact-refinement copy) nil)
     copy))
 
 (defun widen-linear-bindings (environment)

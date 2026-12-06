@@ -102,6 +102,10 @@
          ;; A literal owned class reaches its constructor without the class table.
          (unless (literal-record-class-p build (second form)) (usage-mark-flag usage 'make-instance))
          (scan-usage-list build usage (rest form)))
+        ((and (eq operator 'typep) (consp (cddr form))
+              (not (quoted (third form))) (not (member (third form) '(t nil))))
+         (usage-mark-flag usage 'typep)
+         (scan-usage-list build usage (rest form)))
         ((metadata-operation-name operator)
          (usage-mark-flag usage operator)
          (scan-usage-list build usage (rest form)))

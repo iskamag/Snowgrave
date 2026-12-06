@@ -26,10 +26,66 @@
                  collect `((,condition) ',(mapped-name build condition phase)))
          (otherwise ,datum)))))
 
+(defun has-owned-types-p (build)
+  (or (build-classes build) (build-conditions build) (build-types build)))
+
+(defun deftype-accepts-zero-args-p (build name)
+  (let ((form (find-source-definition build 'deftype name)))
+    (when form
+      (let ((ll (third form)) (skip-next nil))
+        (dolist (item ll t)
+          (cond (skip-next (setf skip-next nil))
+                ((member item '(&whole &environment)) (setf skip-next t))
+                ((member item '(&optional &rest &body &key &allow-other-keys &aux))
+                 (return t))
+                (t (return nil))))))))
+
 (defun emit-open-record-helpers (build)
-  "Keep stage-one construction in its isolated CLOS class namespace."
+  "Keep stage-one construction and dynamic TYPEP in its isolated CLOS namespace."
   (when (build-conditions build)
     (compile-definition (condition-resolver-form build :open)))
+  (when (has-owned-types-p build)
+    (let ((object (gensym "OBJECT")) (type (gensym "TYPE")) (env (gensym "ENV"))
+          (head (gensym "HEAD")) (part (gensym "PART")) (mapped (gensym "MAPPED"))
+          (type-registry (open-name build '%source-type-names))
+          (resolver (open-name build '%resolve-open-type)))
+      (compile-definition
+       `(defparameter ,type-registry
+          ',(append (loop for c in (build-classes build) collect (cons c (open-name build c)))
+                    (loop for c in (build-conditions build) collect (cons c (open-name build c)))
+                    (loop for c in (build-types build) collect (cons c (open-name build c))))))
+      (compile-definition
+       `(defun ,resolver (,type)
+          (labels ((,resolver (,type)
+                     (cond ((symbolp ,type)
+                            (or (cdr (assoc ,type ,type-registry :test #'eq)) ,type))
+                           ((consp ,type)
+                            (let ((,head (first ,type)))
+                              (cond ((member ,head '(member eql integer rational real float short-float
+                                                     single-float double-float long-float signed-byte
+                                                     unsigned-byte mod satisfies))
+                                     ,type)
+                                    ((member ,head '(array simple-array vector))
+                                     (if (rest ,type)
+                                         (list* ,head
+                                                (if (eq (second ,type) '*) '* (,resolver (second ,type)))
+                                                (cddr ,type))
+                                         ,type))
+                                    (t
+                                     (let ((,mapped (if (symbolp ,head)
+                                                        (or (cdr (assoc ,head ,type-registry :test #'eq)) ,head)
+                                                        ,head)))
+                                       (cons ,mapped
+                                             (mapcar (lambda (,part)
+                                                       (if (or (eq ,part '*) (numberp ,part) (keywordp ,part))
+                                                           ,part (,resolver ,part)))
+                                                     (rest ,type))))))))
+                           (t ,type))))
+            (,resolver ,type))))
+      (compile-definition
+       `(defun ,(open-name build '%record-typep) (,object ,type &optional ,env)
+          (let ((,mapped (,resolver ,type)))
+            (if ,env (typep ,object ,mapped ,env) (typep ,object ,mapped)))))))
   (when (build-classes build)
     (let ((class (gensym "CLASS")) (initargs (gensym "INITARGS"))
           (binding (gensym "BINDING")) (target (gensym "TARGET"))
@@ -514,6 +570,116 @@
   ;; Only its computed-class arm depends on the logical class table.
   (emit-record-make-instance-binding build))
 
+(defun emit-record-typep (build)
+  "Emit closed runtime TYPEP support for non-literal type specifiers."
+  (unless (has-owned-types-p build) (return-from emit-record-typep nil))
+  (let* ((object (gensym "OBJECT")) (type (gensym "TYPE")) (env (gensym "ENV"))
+         (part (gensym "PART")) (head (gensym "HEAD")) (mapped (gensym "MAPPED"))
+         (resolver (closed-name build '%resolve-closed-type))
+         (slow (closed-name build '%record-typep-slow))
+         (fast (closed-name build '%record-typep))
+         (metadatap (usage-needs-metadata-p (build-usage build)))
+         (physical-types '(structure-object standard-object generic-function compiled-function
+                           class standard-class)))
+    (emit-form
+     build
+     `(defun ,resolver (,type)
+        (labels ((,resolver (,type)
+                   (cond
+                     ((symbolp ,type)
+                      (when (member ,type ',physical-types)
+                        (error 'simple-error
+                               :format-control "Physical type ~S needs a logical representation check."
+                               :format-arguments (list ,type)))
+                      (case ,type
+                        ,@(loop for description in (build-layouts build)
+                                for name = (class-description-name description)
+                                collect `((,name) ',(rewrite-type build name :closed)))
+                        ,@(loop for condition in (build-conditions build)
+                                collect `((,condition) ',(closed-name build condition)))
+                        ,@(loop for type-name in (build-types build)
+                                collect `((,type-name) ',(closed-name build type-name)))
+                        (otherwise ,type)))
+                     ((consp ,type)
+                      (let ((,head (first ,type)))
+                        (cond
+                          ((member ,head '(member eql integer rational real float short-float
+                                           single-float double-float long-float signed-byte
+                                           unsigned-byte mod satisfies))
+                           ,type)
+                          ((member ,head '(array simple-array vector))
+                           (if (rest ,type)
+                               (list* ,head
+                                      (if (eq (second ,type) '*) '* (,resolver (second ,type)))
+                                      (cddr ,type))
+                               ,type))
+                          (t
+                           (let ((,mapped (if (symbolp ,head)
+                                              (case ,head
+                                                ,@(loop for type-name in (build-types build)
+                                                        collect `((,type-name) ',(closed-name build type-name)))
+                                                (otherwise ,head))
+                                              ,head)))
+                             (cons ,mapped
+                                   (mapcar (lambda (,part)
+                                             (if (or (eq ,part '*) (numberp ,part) (keywordp ,part))
+                                                 ,part (,resolver ,part)))
+                                           (rest ,type))))))))
+                     (t ,type))))
+          (,resolver ,type))))
+    (emit-form
+     build
+     `(defun ,slow (,object ,type &optional ,env)
+        (cond
+          ,@(when metadatap
+              `(((,(closed-name build '%logical-class-p) ,type)
+                 (if (,(closed-name build '%logical-class-owned-p) ,type)
+                     (,fast ,object (,(closed-name build '%logical-class-name) ,type) ,env)
+                     (error 'simple-error
+                            :format-control "Physical type ~S needs a logical representation check."
+                            :format-arguments (list (,(closed-name build '%logical-class-name) ,type)))))))
+          ((symbolp ,type)
+           (when (member ,type ',physical-types)
+             (error 'simple-error
+                    :format-control "Physical type ~S needs a logical representation check."
+                    :format-arguments (list ,type)))
+           (if ,env (typep ,object ,type ,env) (typep ,object ,type)))
+          ((consp ,type)
+           (case (first ,type)
+             ((and)
+              (loop for ,part in (rest ,type) always (,fast ,object ,part ,env)))
+             ((or)
+              (loop for ,part in (rest ,type) thereis (,fast ,object ,part ,env)))
+             ((not)
+              (if (and (consp (rest ,type)) (null (cddr ,type)))
+                  (not (,fast ,object (second ,type) ,env))
+                  (if ,env (typep ,object ,type ,env) (typep ,object ,type))))
+             ((member eql integer rational real float short-float single-float
+               double-float long-float signed-byte unsigned-byte mod)
+              (if ,env (typep ,object ,type ,env) (typep ,object ,type)))
+             (otherwise
+              (let ((,mapped (,resolver ,type)))
+                (if ,env (typep ,object ,mapped ,env) (typep ,object ,mapped))))))
+          (t (if ,env (typep ,object ,type ,env) (typep ,object ,type))))))
+    (emit-form
+     build
+     `(defun ,fast (,object ,type &optional ,env)
+        (if ,env
+            (,slow ,object ,type ,env)
+            (case ,type
+              ,@(loop for description in (build-layouts build)
+                      for name = (class-description-name description)
+                      collect `((,name)
+                                (or ,@(loop for sub in (build-layouts build)
+                                            when (member name (class-description-cpl sub))
+                                              collect `(,(class-description-predicate sub) ,object)))))
+              ,@(loop for condition in (build-conditions build)
+                      collect `((,condition) (typep ,object ',(closed-name build condition))))
+              ,@(loop for type-name in (build-types build)
+                      when (deftype-accepts-zero-args-p build type-name)
+                        collect `((,type-name) (typep ,object ',(closed-name build type-name))))
+              (otherwise (,slow ,object ,type nil))))))))
+
 (defun record-type-mentioned-p (build type)
   (if (consp type)
       (some (lambda (part) (record-type-mentioned-p build part)) type)
@@ -540,11 +706,20 @@ Operands remain source forms for the shared lexical rewriter."
                          `(,(record-operation-helper build operation) ,@(rest form))) t))))
       (typep
        (let ((type-form (third form)))
-         (when (and (consp type-form) (eq (first type-form) 'quote)
-                    (null (cddr type-form)) (record-type-mentioned-p build (second type-form)))
-           (let ((type (second type-form)) (value (gensym "TYPE-VALUE")))
-             (unless (record-slot-type-supported-p build type)
-               (unsupported :record-type "Unsupported closed class type ~S." type))
-             (values (if (eq phase :open)
-                         `(typep ,(second form) ',(rewrite-type build type :open))
-                         `(let ((,value ,(second form))) ,(closed-slot-type-test build type value))) t))))))))
+         (cond
+           ((and (consp type-form) (eq (first type-form) 'quote)
+                 (null (cddr type-form)) (record-type-mentioned-p build (second type-form)))
+            (let ((type (second type-form)) (value (gensym "TYPE-VALUE")))
+              (unless (record-slot-type-supported-p build type)
+                (unsupported :record-type "Unsupported closed class type ~S." type))
+              (values (if (eq phase :open)
+                          `(typep ,(second form) ',(rewrite-type build type :open) ,@(cdddr form))
+                          `(let ((,value ,(second form)))
+                             ,@(cdddr form)
+                             ,(closed-slot-type-test build type value)))
+                      t)))
+           ((and (consp (cddr form))
+                 (not (quoted type-form))
+                 (not (member type-form '(t nil)))
+                 (has-owned-types-p build))
+            (values `(,(mapped-name build '%record-typep phase) ,@(rest form)) t))))))))

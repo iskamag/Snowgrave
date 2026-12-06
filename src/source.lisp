@@ -262,6 +262,10 @@
     ((and (consp form) (member (first form) '(list list* cons)))
      (cons (first form)
            (mapcar (lambda (part) (rewrite-type-body-form build part phase)) (rest form))))
+    ((and (consp form) (symbolp (first form))
+          (not (special-operator-p (first form)))
+          (macro-function (first form)))
+     (rewrite-type-body-form build (macroexpand-1 form) phase))
     ((consp form)
      ;; Preserve general compile-time expander expressions while mapping owned types/constants.
      (mapcar (lambda (part) (rewrite-type-body-form build part phase)) form))
