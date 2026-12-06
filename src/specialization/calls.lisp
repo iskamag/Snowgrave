@@ -44,7 +44,8 @@
               (specialization-source item)
               `(defun ,target ,parameters
                  ,@(let ((types (loop for parameter in parameters for value in facts
-                                      unless (eq (fact-type value) t) collect `(type ,(fact-type value) ,parameter))))
+                                      unless (member (fact-type value) '(t nil))
+                                        collect `(type ,(fact-type value) ,parameter))))
                      (when types (list (cons 'declare types))))
                  ,body))
         (push item (configuration-emitted configuration))
@@ -107,7 +108,19 @@
            (roles (gethash (slot-case-field row) (configuration-fields configuration)))
            (values (remove-duplicates (loop for row in roles append (copy-list (cdr row)))))
            (result (case (slot-plan-operation plan)
-                     (:read (cond ((null roles) (make-fact))
+                     (:read (cond ((null roles)
+                                   (let ((type (cond ((not (eq (slot-case-value-type row) t))
+                                                      (slot-case-value-type row))
+                                                     ((and (slot-case-never-unbound-p row)
+                                                           (not (eq (slot-case-declared-type row) t))
+                                                           (fact-known receiver)
+                                                           (funcall (slot-case-predicate row) (fact-value receiver))
+                                                           (logbitp (slot-case-index row)
+                                                                    (funcall (slot-case-bound-accessor row)
+                                                                             (fact-value receiver))))
+                                                      (slot-case-declared-type row))
+                                                     (t t))))
+                                     (make-fact :type type)))
                                   ;; A singleton role is an identity guarantee,
                                   ;; unlike an ordinary mutable field's value.
                                   ((null (rest values)) (literal-fact (first values)))

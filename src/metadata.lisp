@@ -132,15 +132,16 @@
                       (when errorp (error "No admitted closed class named ~S." name)))))
     (emit-form build
                `(defun ,(metadata-function-name build 'class-of :closed) (,object)
-                  (cond
-                    ((,class-p ,object) (,lookup 'standard-class))
-                    ((,slot-p ,object) (,lookup 'closer-mop:standard-effective-slot-definition))
+                  (case (type-of ,object)
+                    ((,class-type) (,lookup 'standard-class))
+                    ((,slot-type) (,lookup 'closer-mop:standard-effective-slot-definition))
                     ,@(loop for description in (build-layouts build)
-                            collect `((,(class-description-predicate description) ,object)
+                            collect `((,(class-description-type description))
                                       (,lookup ',(class-description-name description))))
-                    (t (error 'type-error :datum ,object
-                              :expected-type '(or ,class-type ,slot-type
-                                                  ,@(mapcar #'class-description-type (build-layouts build))))))))
+                    (otherwise
+                     (error 'type-error :datum ,object
+                            :expected-type '(or ,class-type ,slot-type
+                                                ,@(mapcar #'class-description-type (build-layouts build))))))))
     (emit-form build
                `(defun ,(metadata-function-name build 'class-name :closed) (,object)
                   (,class-name ,object)))

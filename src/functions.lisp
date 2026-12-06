@@ -10,6 +10,8 @@
 
 (defun emit-functions (build)
   (dolist (form (build-forms build))
+    (when (eq (first form) 'declaim)
+      (emit-form build (rewrite-declaim-definition build form :closed)))
     (when (eq (first form) 'defun)
       (destructuring-bind (operator name lambda-list &rest body) form
         (declare (ignore operator))

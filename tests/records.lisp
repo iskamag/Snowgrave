@@ -239,3 +239,41 @@
                         "Standalone COMPILE-FILE failed on unit with DEFTYPE/DEFINE-CONDITION")))
           (ignore-errors (delete-file src))
           (ignore-errors (delete-file fasl)))))))
+
+(defun dispatch-pruning-and-forward-slot-tests ()
+  ;; Mutually recursive record slot types across many classes plus a 2-arg generic
+  ;; specialized on only two classes: verifies exact dispatch, logical CLASS-OF,
+  ;; and invalid-slot diagnostics without cross-product CASE blowup.
+  (let ((source
+          (with-output-to-string (out)
+            (format out "((defclass node-a () ((peer :type (or null node-b) :initform nil :accessor node-peer)))")
+            (format out " (defclass node-b () ((peer :type (or null node-a) :initform nil :accessor node-peer)))")
+            (loop for i from 1 to 24 do
+              (format out " (defclass extra-~D () ((tag :initform ~D :reader extra-tag)))" i i))
+            (format out " (defgeneric pair-tag (x y))")
+            (format out " (defmethod pair-tag ((x node-a) (y node-b)) (declare (ignore x y)) :a-b)")
+            (format out " (defmethod pair-tag ((x node-b) (y node-a)) (declare (ignore x y)) :b-a)")
+            (format out " (defmethod pair-tag ((x t) (y t)) (declare (ignore x y)) :other)")
+            (format out " (defun missing-on-record () (slot-value (make-instance 'extra-12) 'peer))")
+            (format out " (defun missing-on-non-record () (slot-value 42 'peer))")
+            (format out " (defun entry ()
+                            (let ((a (make-instance 'node-a))
+                                  (b (make-instance 'node-b))
+                                  (e (make-instance 'extra-12)))
+                              (setf (node-peer a) b (node-peer b) a)
+                              (values (pair-tag a b) (pair-tag b a) (pair-tag e a) (pair-tag 1 2)
+                                      (eq b (node-peer a)) (eq a (node-peer b))
+                                      (class-name (class-of e))))))"))))
+    (multiple-value-bind (unit package)
+        (make-fixture :dispatch-pruning-forward-slots source
+                      "(entry missing-on-record missing-on-non-record)"
+                      "((entry ()) (missing-on-record ()) (missing-on-non-record ()))"
+                      "(node-peer (setf node-peer) extra-tag pair-tag)")
+      (compare-entry unit package "ENTRY" nil
+                     `((:a-b :b-a :other :other t t ,(find-symbol "EXTRA-12" package)) nil))
+      (check-signals (simple-error)
+        (funcall (snowgrave:unit-function unit (find-symbol "MISSING-ON-RECORD" package)))
+        "Closed missing-slot diagnostic did not signal SIMPLE-ERROR on a record")
+      (check-signals (type-error)
+        (funcall (snowgrave:unit-function unit (find-symbol "MISSING-ON-NON-RECORD" package)))
+        "Closed invalid-slot diagnostic did not signal TYPE-ERROR on a non-record"))))

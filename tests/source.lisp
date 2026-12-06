@@ -112,3 +112,41 @@
     (check (equal '(1 :snapshot) (multiple-value-list (funcall entry)))
            "Repeated call changed the frozen expansion")
     (check (= 1 *macro-expansion-count*) "Runtime call expanded source again")))
+
+(defun declaim-and-destructuring-tests ()
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :declaim-and-destructuring
+       "((declaim (optimize (safety 1))
+                   (inline add-pair)
+                   (notinline scale-pair)
+                   (ftype (function (fixnum fixnum) fixnum) add-pair))
+          (defun add-pair (a b) (+ a b))
+          (defun scale-pair (n k) (* n k))
+          (defun unpack-fixed (pair)
+            (destructuring-bind (a b) pair
+              (add-pair a b)))
+          (defun unpack-rest (items)
+            (destructuring-bind (head &rest tail) items
+              (scale-pair head (length tail))))
+          (defun unpack-key (items)
+            (destructuring-bind (tag &key (step 1) &allow-other-keys) items
+              (list tag (+ step 10)))))"
+       "(unpack-fixed unpack-rest unpack-key)"
+       "((unpack-fixed (list)) (unpack-rest (list)) (unpack-key (list)))"
+       "()")
+    (compare-entry unit package "UNPACK-FIXED" '((3 4)) '((7) nil))
+    (compare-entry unit package "UNPACK-REST" '((5 a b c)) '((15) nil))
+    (compare-entry unit package "UNPACK-KEY" '((:ok :step 7 :extra 99)) '(((:ok 17)) nil))
+    (compare-entry unit package "UNPACK-KEY" '((:default)) '(((:default 11)) nil))
+    (check-signals (error)
+      (funcall (snowgrave:unit-function unit (find-symbol "UNPACK-FIXED" package)) '(1))
+      "DESTRUCTURING-BIND accepted an under-length list")
+    (check-signals (error)
+      (funcall (snowgrave:unit-function unit (find-symbol "UNPACK-FIXED" package)) '(1 2 3))
+      "DESTRUCTURING-BIND accepted an over-length list"))
+  (check-signals (snowgrave:snowgrave-error :definition)
+    (make-fixture :unsupported-declaim
+                  "((declaim (special *x*)) (defun entry () 1))"
+                  "(entry)" "((entry ()))" "()")
+    "Unsupported DECLAIM specifier bypassed admission"))

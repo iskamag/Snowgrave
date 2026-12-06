@@ -27,22 +27,37 @@
           (unsupported :native-partition "Overlapping native classes ~S and ~S need an explicit partition."
                        (cl:class-name (first tail)) (cl:class-name other)))))
     (setf native (stable-sort native #'> :key (lambda (class) (length (closer-mop:class-precedence-list class)))))
-    (append (mapcar (lambda (name) (make-dispatch-cut :kind :record :type name :class (source-specializer-class build name)))
-                    (build-classes build))
-            (loop for tail on native for index from 0
-                  collect (make-dispatch-cut :kind :native :type (cl:class-name (first tail)) :class (first tail)
-                                     :excluded (mapcar #'cl:class-name (subseq native 0 index))))
-            (list (make-dispatch-cut :kind :other :type t :class (find-class t)
-                                     :excluded (mapcar #'cl:class-name native))))))
+    (let* ((owned-specializers
+             (remove-if-not (lambda (class) (source-class-for-metaobject build class)) specializers))
+           (relevant-records
+             (when owned-specializers
+               (loop for name in (build-classes build)
+                     for class = (source-specializer-class build name)
+                     for cpl = (closer-mop:class-precedence-list class)
+                     when (some (lambda (spec) (member spec cpl)) owned-specializers)
+                       collect (make-dispatch-cut :kind :record :type name :class class)))))
+      (append relevant-records
+              (loop for tail on native for index from 0
+                    collect (make-dispatch-cut :kind :native :type (cl:class-name (first tail)) :class (first tail)
+                                       :excluded (mapcar #'cl:class-name (subseq native 0 index))))
+              (list (make-dispatch-cut :kind :other :type t :class (find-class t)
+                                       :excluded (mapcar #'cl:class-name native)))))))
 
 (defun axis-cut-test (build cut value)
   (case (dispatch-cut-kind cut)
     (:any t)
     (:record (closed-exact-class-test build (dispatch-cut-type cut) value))
+    ;; Every admitted native specializer is a CL built-in-class other than T,
+    ;; strictly disjoint from every closed DEFSTRUCT record class.
+    (:native
+     (let ((excluded (dispatch-cut-excluded cut)))
+       (if excluded
+           `(and (typep ,value ',(dispatch-cut-type cut))
+                 (not (or ,@(mapcar (lambda (name) `(typep ,value ',name)) excluded))))
+           `(typep ,value ',(dispatch-cut-type cut)))))
     (otherwise
      `(and (not (or ,@(mapcar (lambda (name) (closed-exact-class-test build name value))
                               (build-classes build))))
-           ,@(when (eq (dispatch-cut-kind cut) :native) `((typep ,value ',(dispatch-cut-type cut))))
            ,@(when (dispatch-cut-excluded cut) `((not (or ,@(mapcar (lambda (name) `(typep ,value ',name))
                                                     (dispatch-cut-excluded cut))))))))))
 
@@ -116,6 +131,7 @@
 
 (defun generic-method-groups (build generic gf axes)
   "Group cell indices by the MOP's ordered applicable-method list."
+  (declare (ignore build))
   (let ((groups nil))
     (loop for cell in (method-cartesian-product axes)
           for index from 0

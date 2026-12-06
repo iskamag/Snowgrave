@@ -48,55 +48,105 @@
                        option))
                  options))))
 
+(defun validate-declaim-form (form)
+  (unless (rest form)
+    (unsupported :definition "Empty DECLAIM form ~S." form))
+  (dolist (spec (rest form))
+    (unless (consp spec)
+      (unsupported :definition "Invalid DECLAIM specifier ~S." spec))
+    (case (first spec)
+      ((inline notinline)
+       (unless (every #'function-name-p (rest spec))
+         (unsupported :definition "Invalid DECLAIM ~S specifier ~S." (first spec) spec)))
+      (optimize
+       (unless (every (lambda (item)
+                        (or (symbolp item)
+                            (and (consp item) (symbolp (first item)) (null (cddr item)))))
+                      (rest spec))
+         (unsupported :definition "Invalid DECLAIM OPTIMIZE specifier ~S." spec)))
+      (ftype
+       (unless (and (>= (length spec) 3) (every #'function-name-p (cddr spec)))
+         (unsupported :definition "Invalid DECLAIM FTYPE specifier ~S." spec)))
+      (otherwise
+       (unsupported :definition "Unsupported DECLAIM specifier ~S." spec)))))
+
+(defun rewrite-declaim-name (build name phase)
+  (if (or (member name (build-functions build) :test #'equal)
+          (member name (build-generics build) :test #'equal)
+          (member name (build-condition-accessors build) :test #'equal))
+      (mapped-name build name phase)
+      name))
+
+(defun rewrite-declaim-definition (build form phase)
+  (cons 'declaim
+        (mapcar (lambda (spec)
+                  (case (first spec)
+                    ((inline notinline)
+                     (cons (first spec)
+                           (mapcar (lambda (name) (rewrite-declaim-name build name phase))
+                                   (rest spec))))
+                    (ftype
+                     (list* 'ftype (rewrite-type build (second spec) phase)
+                            (mapcar (lambda (name) (rewrite-declaim-name build name phase))
+                                    (cddr spec))))
+                    (optimize spec)
+                    (otherwise (unsupported :definition "Unsupported DECLAIM specifier ~S." spec))))
+                (rest form))))
+
 (defun index-source (build)
   (let ((forms (build-forms build)))
     (unless (and forms (ignore-errors (list-length forms)))
       (unsupported :source-sequence "Source must be a finite nonempty ordered list."))
     (dolist (form forms)
-      (unless (and (consp form) (function-name-p (second form)))
+      (unless (consp form)
         (unsupported :definition "Invalid definition ~S." form))
-      (case (first form)
-        (define-method-combination
-         (when (and (cddr form) (listp (third form)))
-           (unsupported :method-combination "Long-form method combination ~S needs a source producer." (second form)))
-         (unless (and (symbolp (second form)) (evenp (length (cddr form)))
-                      (loop for (key) on (cddr form) by #'cddr
-                            always (member key '(:operator :identity-with-one-argument :documentation))))
-           (unsupported :method-combination "Invalid short method combination ~S." (second form))))
-        (defclass
-         (push (second form) (build-classes build))
-         (dolist (slot (fourth form))
-           (when (consp slot)
-             (loop for (key value) on (rest slot) by #'cddr
-                   do (case key
-                        (:reader (pushnew value (build-generics build) :test #'equal))
-                        (:writer (pushnew value (build-generics build) :test #'equal))
-                        (:accessor (pushnew value (build-generics build) :test #'equal)
-                                   (pushnew (list 'setf value) (build-generics build) :test #'equal)))))))
-        (define-condition
-         (unless (and (symbolp (second form)) (listp (third form)) (listp (fourth form)))
-           (unsupported :definition "Invalid DEFINE-CONDITION ~S." form))
-         (push (second form) (build-conditions build))
-         (dolist (slot (fourth form))
-           (when (consp slot)
-             (loop for (key value) on (rest slot) by #'cddr
-                   do (case key
-                        (:reader (pushnew value (build-condition-accessors build) :test #'equal))
-                        (:writer (pushnew value (build-condition-accessors build) :test #'equal))
-                        (:accessor (pushnew value (build-condition-accessors build) :test #'equal)
-                                   (pushnew (list 'setf value) (build-condition-accessors build) :test #'equal)))))))
-        (deftype
-         (unless (and (symbolp (second form)) (listp (third form)))
-           (unsupported :definition "Invalid DEFTYPE ~S." form))
-         (push (second form) (build-types build)))
-        (defgeneric (pushnew (second form) (build-generics build) :test #'equal))
-        (defmethod (push form (build-method-sources build))
-                   (pushnew (second form) (build-generics build) :test #'equal))
-        (defun (push (second form) (build-functions build)))
-        ((defvar defparameter defconstant)
-         (push (second form) (build-globals build))
-         (when (eq (first form) 'defconstant) (push (second form) (build-constants build))))
-        (otherwise (unsupported :definition "Unsupported top-level form ~S." (first form)))))
+      (if (eq (first form) 'declaim)
+          (validate-declaim-form form)
+          (progn
+            (unless (function-name-p (second form))
+              (unsupported :definition "Invalid definition ~S." form))
+            (case (first form)
+              (define-method-combination
+               (when (and (cddr form) (listp (third form)))
+                 (unsupported :method-combination "Long-form method combination ~S needs a source producer." (second form)))
+               (unless (and (symbolp (second form)) (evenp (length (cddr form)))
+                            (loop for (key) on (cddr form) by #'cddr
+                                  always (member key '(:operator :identity-with-one-argument :documentation))))
+                 (unsupported :method-combination "Invalid short method combination ~S." (second form))))
+              (defclass
+               (push (second form) (build-classes build))
+               (dolist (slot (fourth form))
+                 (when (consp slot)
+                   (loop for (key value) on (rest slot) by #'cddr
+                         do (case key
+                              (:reader (pushnew value (build-generics build) :test #'equal))
+                              (:writer (pushnew value (build-generics build) :test #'equal))
+                              (:accessor (pushnew value (build-generics build) :test #'equal)
+                                         (pushnew (list 'setf value) (build-generics build) :test #'equal)))))))
+              (define-condition
+               (unless (and (symbolp (second form)) (listp (third form)) (listp (fourth form)))
+                 (unsupported :definition "Invalid DEFINE-CONDITION ~S." form))
+               (push (second form) (build-conditions build))
+               (dolist (slot (fourth form))
+                 (when (consp slot)
+                   (loop for (key value) on (rest slot) by #'cddr
+                         do (case key
+                              (:reader (pushnew value (build-condition-accessors build) :test #'equal))
+                              (:writer (pushnew value (build-condition-accessors build) :test #'equal))
+                              (:accessor (pushnew value (build-condition-accessors build) :test #'equal)
+                                         (pushnew (list 'setf value) (build-condition-accessors build) :test #'equal)))))))
+              (deftype
+               (unless (and (symbolp (second form)) (listp (third form)))
+                 (unsupported :definition "Invalid DEFTYPE ~S." form))
+               (push (second form) (build-types build)))
+              (defgeneric (pushnew (second form) (build-generics build) :test #'equal))
+              (defmethod (push form (build-method-sources build))
+                         (pushnew (second form) (build-generics build) :test #'equal))
+              (defun (push (second form) (build-functions build)))
+              ((defvar defparameter defconstant)
+               (push (second form) (build-globals build))
+               (when (eq (first form) 'defconstant) (push (second form) (build-constants build))))
+              (otherwise (unsupported :definition "Unsupported top-level form ~S." (first form)))))))
     (setf (build-classes build) (nreverse (build-classes build))
           (build-conditions build) (nreverse (build-conditions build))
           (build-condition-accessors build) (nreverse (build-condition-accessors build))
@@ -193,6 +243,7 @@
           (otherwise value)))))
     (define-condition (rewrite-condition-definition build form :open))
     (deftype (rewrite-type-definition build form :open))
+    (declaim (rewrite-declaim-definition build form :open))
     (defgeneric
      `(closer-mop:defgeneric ,(open-name build (second form)) ,(third form)
         ,@(mapcar (lambda (option)

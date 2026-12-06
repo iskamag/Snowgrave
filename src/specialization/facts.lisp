@@ -2,11 +2,13 @@
 
 ;;; Facts describe declared types and sealed identities; mutable fields are never sampled.
 
-;; Extending a contour pushes bindings onto its own slots; outer alists stay shared and unchanged.
+;; Extending a contour pushes bindings onto its own slots; outer lists stay shared and unchanged.
 (defstruct (lexical-facts (:conc-name env-)) variables functions)
+(defstruct env-binding name id fact)
 (defstruct lambda-source form environment)
 
-(defstruct fact (type t) value known callable (owned-callable nil :type boolean))
+(defstruct fact (type t) value known callable (owned-callable nil :type boolean)
+           (mutable nil) (declared-type t))
 
 (defstruct specialization name fact source)
 
@@ -14,11 +16,109 @@
 
 (defstruct local-scope (definitions nil) (cache (make-hash-table :test #'equal)))
 
+(defun copy-immutable-fact (fact)
+  (let ((copy (copy-fact fact)))
+    (setf (fact-mutable copy) nil
+          (fact-declared-type copy) t)
+    copy))
+
+(defun type-subtract (type excluded)
+  (cond ((subtypep type excluded) nil)
+        ((and (consp type) (eq (first type) 'or))
+         (let ((remaining (remove-if (lambda (arm) (subtypep arm excluded)) (rest type))))
+           (cond ((null remaining) nil)
+                 ((null (rest remaining)) (first remaining))
+                 (t (cons 'or remaining)))))
+        ((eq type t) `(not ,excluded))
+        (t `(and ,type (not ,excluded)))))
+
+(defun type-union (left right)
+  (cond ((equal left right) left)
+        ((subtypep left right) right)
+        ((subtypep right left) left)
+        (t (let ((arms (remove-duplicates
+                        (append (if (and (consp left) (eq (first left) 'or)) (rest left) (list left))
+                                (if (and (consp right) (eq (first right) 'or)) (rest right) (list right)))
+                        :test #'equal)))
+             (if (null (rest arms)) (first arms) (cons 'or arms))))))
+
+(defun refined-type (previous type)
+  (cond ((and (consp type) (eq (first type) 'not) (= (length type) 2))
+         (type-subtract previous (second type)))
+        ((subtypep previous type) previous)
+        ((subtypep type previous) type)
+        (t `(and ,previous ,type))))
+
 (defun refined-fact-type (fact type)
-  (let ((previous (fact-type fact)))
-    (cond ((subtypep previous type) previous)
-          ((subtypep type previous) type)
-          (t `(and ,previous ,type)))))
+  (refined-type (fact-type fact) type))
+
+(defun env-lookup (environment name)
+  (find name (env-variables environment) :key #'env-binding-name :test #'eq))
+
+(defun env-variable-fact (environment name)
+  (let ((binding (env-lookup environment name)))
+    (and binding (env-binding-fact binding))))
+
+(defun env-bind (environment name fact)
+  (push (make-env-binding :name name :id (gensym "BIND") :fact fact)
+        (env-variables environment)))
+
+(defun env-update (environment name new-fact)
+  (let ((bindings (env-variables environment))
+        (updated nil))
+    (setf (env-variables environment)
+          (loop for binding in bindings
+                collect (if (and (not updated) (eq (env-binding-name binding) name))
+                            (progn (setf updated t)
+                                   (make-env-binding :name name :id (env-binding-id binding) :fact new-fact))
+                            binding)))))
+
+(defun env-join-variables (configuration base-vars then-vars else-vars assigned-vars)
+  (loop for base in base-vars
+        for name = (env-binding-name base)
+        for base-fact = (env-binding-fact base)
+        collect
+        (if (and (eq (fact-mutable base-fact) :linear)
+                 (member name assigned-vars :test #'eq))
+            (let* ((id (env-binding-id base))
+                   (then-binding (find id then-vars :key #'env-binding-id :test #'eq))
+                   (else-binding (find id else-vars :key #'env-binding-id :test #'eq))
+                   (then-fact (if then-binding (env-binding-fact then-binding) base-fact))
+                   (else-fact (if else-binding (env-binding-fact else-binding) base-fact)))
+              (if (and (eq then-fact base-fact) (eq else-fact base-fact))
+                  base
+                  (let* ((joined (fact-union configuration then-fact else-fact))
+                         (declared (fact-declared-type base-fact)))
+                    (make-env-binding
+                     :name name :id id
+                     :fact (make-fact :type (refined-type (fact-type joined) declared)
+                                      :owned-callable (fact-owned-callable joined)
+                                      :mutable :linear
+                                      :declared-type declared)))))
+            base)))
+
+(defun env-sync-outer (outer inner assigned-vars)
+  (when assigned-vars
+    (let ((inner-vars (env-variables inner)))
+      (setf (env-variables outer)
+            (loop for base in (env-variables outer)
+                  for name = (env-binding-name base)
+                  for base-fact = (env-binding-fact base)
+                  collect
+                  (if (and (eq (fact-mutable base-fact) :linear)
+                           (member name assigned-vars :test #'eq))
+                      (let ((matched (find (env-binding-id base) inner-vars :key #'env-binding-id :test #'eq)))
+                        (if (and matched (not (eq (env-binding-fact matched) base-fact)))
+                            (let ((declared (fact-declared-type base-fact))
+                                  (in-fact (env-binding-fact matched)))
+                              (make-env-binding
+                               :name name :id (env-binding-id base)
+                               :fact (make-fact :type (refined-type (fact-type in-fact) declared)
+                                                :owned-callable (fact-owned-callable in-fact)
+                                                :mutable :linear
+                                                :declared-type declared)))
+                            base))
+                      base))))))
 
 (defun configuration-plan (configuration)
   (closed-unit-plan (configuration-unit configuration)))
@@ -60,8 +160,7 @@
 
 (defun fact-union (configuration left right)
   (if (equal (fact-key configuration left) (fact-key configuration right)) left
-      (make-fact :type (if (equal (fact-type left) (fact-type right)) (fact-type left)
-                          `(or ,(fact-type left) ,(fact-type right)))
+      (make-fact :type (type-union (fact-type left) (fact-type right))
                  :owned-callable (or (fact-owned-callable left) (fact-owned-callable right)))))
 
 (defun audit-callable-transfer (configuration fact destination)
@@ -104,6 +203,63 @@
 
 (defun unstable-source-variables (configuration form body)
   (append (assigned-source-variables form) (declared-special-variables body)
+          (unit-plan-special-variables (configuration-plan configuration))))
+
+(defun nonlinear-assigned-variables (form)
+  ;; Assignments inside loops, closures, handlers, unwind-protect, or a block
+  ;; with RETURN-FROM fall back to conservative unknown facts.
+  (let ((names nil))
+    (labels ((mark-all (node)
+               (dolist (name (assigned-source-variables node))
+                 (pushnew name names)))
+             (walk-list (forms)
+               (dolist (sub forms) (walk sub)))
+             (walk (node)
+               (when (consp node)
+                 (case (first node)
+                   ((quote load-time-value go declare) nil)
+                   (function
+                    (when (and (consp (second node)) (eq (first (second node)) 'lambda))
+                      (mark-all (second node))))
+                   ((lambda tagbody unwind-protect handler-case handler-bind restart-case restart-bind)
+                    (mark-all node))
+                   (block
+                    (if (source-return-p (second node) (cddr node))
+                        (mark-all node)
+                        (walk-list (cddr node))))
+                   ((flet labels)
+                    (dolist (fn (second node))
+                      (mark-all `(lambda ,(second fn) ,@(cddr fn))))
+                    (walk-list (cddr node)))
+                   ((let let*)
+                    (dolist (binding (second node))
+                      (when (consp binding) (walk (second binding))))
+                    (walk-list (cddr node)))
+                   (setq
+                    (loop for (nil val) on (rest node) by #'cddr
+                          do (walk val)))
+                   (setf
+                    (loop for (place val) on (rest node) by #'cddr
+                          do (when (consp place) (walk-list (rest place)))
+                             (walk val)))
+                   (multiple-value-bind
+                    (walk (third node))
+                    (walk-list (cdddr node)))
+                   ((the return-from)
+                    (walk (third node)))
+                   (check-type
+                    (walk (second node)))
+                   (assert
+                    (walk (second node))
+                    (walk-list (cdddr node)))
+                   (otherwise
+                    (when (consp (first node)) (mark-all (first node)))
+                    (walk-list (rest node)))))))
+      (walk form))
+    names))
+
+(defun nonlinear-unstable-variables (configuration form body)
+  (append (nonlinear-assigned-variables form) (declared-special-variables body)
           (unit-plan-special-variables (configuration-plan configuration))))
 
 (defun source-return-p (name form)

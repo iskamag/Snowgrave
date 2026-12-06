@@ -209,8 +209,14 @@
     (multiple-value-bind (initform placeholder-type) (record-storage-initializer open-type)
       (setf (slot-description-storage-initform slot) initform
             (slot-description-storage-type slot)
-            (if (subtypep placeholder-type open-type) closed-type
-                `(or ,closed-type ,placeholder-type))))))
+            ;; Closed record classes are always boxed pointers and may mutually
+            ;; or self-reference before all DEFSTRUCTs exist. Keeping physical
+            ;; slot storage T avoids forward-reference unknown-type blowup in
+            ;; DEFSTRUCT while retaining exact write checks and post-DEFSTRUCT
+            ;; read THE declarations in RECORD-SLOT-BODY.
+            (cond ((record-type-mentioned-p build type) t)
+                  ((subtypep placeholder-type open-type) closed-type)
+                  (t `(or ,closed-type ,placeholder-type)))))))
 
 (defun prepare-records (build)
   (setf (build-layouts build)
@@ -283,15 +289,24 @@
            `(error 'type-error :datum ,access :expected-type ',type))
           (t `(the ,(rewrite-type build type :closed) ,access)))))
 
+(defun slot-always-bound-p (build slot)
+  (let ((usage (build-usage build)))
+    (and (slot-description-initform-p slot)
+         (not (usage-computed-p usage :unbind))
+         (not (usage-slot-p usage :unbind (slot-description-name slot))))))
+
 (defun record-slot-body (build description slot operation object value)
   (let* ((index (slot-description-index slot))
          (bound `(,(class-description-bound-accessor description) ,object))
-         (access `(,(slot-description-field slot) ,object)))
+         (access `(,(slot-description-field slot) ,object))
+         (always-bound (slot-always-bound-p build slot)))
     (ecase operation
-      (:read `(if (logbitp ,index ,bound)
-                  ,(record-bound-read-form build slot access)
-                  (,(closed-name build '%record-unbound)
-                   ,object ',(slot-description-name slot))))
+      (:read (if always-bound
+                 (record-bound-read-form build slot access)
+                 `(if (logbitp ,index ,bound)
+                      ,(record-bound-read-form build slot access)
+                      (,(closed-name build '%record-unbound)
+                       ,object ',(slot-description-name slot)))))
       (:write
        (let ((type (slot-description-type slot)))
          `(progn
@@ -300,7 +315,7 @@
                     (error 'type-error :datum ,value :expected-type ',type))))
             (setf ,access ,value ,bound (logior ,bound ,(ash 1 index)))
             ,value)))
-      (:boundp `(logbitp ,index ,bound))
+      (:boundp (if always-bound t `(logbitp ,index ,bound)))
       (:unbind `(progn (setf ,access ,(slot-description-storage-initform slot)
                             ,bound (logandc2 ,bound ,(ash 1 index))) ,object)))))
 
@@ -310,10 +325,11 @@
   (let ((object (gensym "RECORD")) (slot (gensym "SLOT")) (value (gensym "VALUE")))
     (emit-form build
       `(defun ,(closed-name build '%record-invalid-slot) (,object ,slot)
-         (unless (or ,@(loop for description in (build-layouts build)
-                            collect `(,(class-description-predicate description) ,object)))
-           (error 'type-error :datum ,object
-                  :expected-type '(or ,@(mapcar #'class-description-type (build-layouts build)))))
+         (case (type-of ,object)
+           ((,@(mapcar #'class-description-type (build-layouts build))) nil)
+           (otherwise
+            (error 'type-error :datum ,object
+                   :expected-type '(or ,@(mapcar #'class-description-type (build-layouts build))))))
          (error 'simple-error
                 :format-control "The slot ~S is missing from the object ~S."
                 :format-arguments (list ,slot ,object))))
@@ -344,11 +360,25 @@
                          for field = (find slot (class-description-slots description)
                                            :key #'slot-description-name)
                          when field collect
-                           (make-slot-case
-                            :type (class-description-type description)
-                            :predicate (class-description-predicate description)
-                            :field (slot-description-field field)
-                            :body (record-slot-body build description field operation object value)))))
+                           (let* ((never-unbound (and (not (usage-computed-p usage :unbind))
+                                                      (not (usage-slot-p usage :unbind (slot-description-name field)))))
+                                  (raw-type (slot-description-type field))
+                                  (declared-type (if (and (not (trivial-slot-type-p raw-type))
+                                                          (not (subtypep (rewrite-type build raw-type :open) nil)))
+                                                     (rewrite-type build raw-type :closed)
+                                                     t)))
+                             (make-slot-case
+                              :type (class-description-type description)
+                              :predicate (class-description-predicate description)
+                              :field (slot-description-field field)
+                              :value-type (if (and (slot-description-initform-p field) never-unbound)
+                                              declared-type
+                                              t)
+                              :declared-type declared-type
+                              :index (slot-description-index field)
+                              :bound-accessor (class-description-bound-accessor description)
+                              :never-unbound-p never-unbound
+                              :body (record-slot-body build description field operation object value))))))
         (push (make-slot-plan :name (record-slot-function build operation slot)
                     :operation operation :slot slot :arguments arguments
                     :invalid (closed-name build '%record-invalid-slot)
