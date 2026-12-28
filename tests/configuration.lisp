@@ -557,4 +557,38 @@
       (check (= 27 (funcall b-key)) "Configured &KEY generic with :around + CALL-NEXT-METHOD failed")
       (check-signals (snowgrave:snowgrave-error :configuration-arity)
         (snowgrave:bind-entry unit (find-symbol "CALL-BAD-KEY" package) (list obj 5))
-        "Unknown keyword on configured &KEY generic was not rejected"))))
+        "Unknown keyword on configured &KEY generic was not rejected")))
+  ;; Standard CL type predicate folding (e.g. FUNCTIONP on closed component types)
+  ;; and component-vector role traversal (simple-vector of owned components).
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :vector-roles-and-predicates
+       "((defclass leaf () ((v :initarg :v :reader leaf-v)))
+         (defclass sub-leaf (leaf) ())
+         (defgeneric read-leaf (x))
+         (defmethod read-leaf ((x leaf)) (leaf-v x))
+         (defmethod read-leaf ((x sub-leaf)) (* 10 (leaf-v x)))
+         (defclass holder () ((inner :initarg :inner :reader holder-inner)))
+         (defclass container () ((items :initarg :items :reader container-items)))
+         (defun mk ()
+           (make-instance 'container
+                          :items (vector (make-instance 'holder :inner (make-instance 'leaf :v 3))
+                                         (make-instance 'holder :inner (make-instance 'leaf :v 4)))))
+         (defun mk-bad ()
+           (make-instance 'container :items (vector 1 2 3)))
+         (defun sum-items (c)
+           (let ((vec (container-items c)) (acc 0))
+             (dotimes (i (length vec) acc)
+               (let ((h (svref vec i)))
+                 (incf acc (if (functionp h) (funcall h) (read-leaf (holder-inner h)))))))))"
+       "(mk mk-bad sum-items)"
+       "((mk ()) (mk-bad ()) (sum-items (container)))"
+       "(leaf-v read-leaf holder-inner container-items)")
+    (let* ((ok (funcall (snowgrave:unit-function unit (find-symbol "MK" package))))
+           (bad (funcall (snowgrave:unit-function unit (find-symbol "MK-BAD" package))))
+           (roles (fixture-read package "((container items) (holder inner))"))
+           (bound (snowgrave:bind-entry unit (find-symbol "SUM-ITEMS" package) (list ok) :roles roles)))
+      (check (= 7 (funcall bound)) "Component-vector role traversal + FUNCTIONP folding failed")
+      (check-signals (snowgrave:snowgrave-error :configuration-role)
+        (snowgrave:bind-entry unit (find-symbol "SUM-ITEMS" package) (list bad) :roles roles)
+        "Non-component vector was accepted as a component-vector role"))))

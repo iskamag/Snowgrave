@@ -7,6 +7,7 @@
 
 (defstruct configuration
   unit roles fields entry write-fields emitted functions
+  (vector-roles (make-hash-table :test #'eq))
   (specializations (make-hash-table :test #'equal))
   (mutations (make-hash-table :test #'eq))
   (captures (make-array 0 :adjustable t :fill-pointer 0))
@@ -42,14 +43,21 @@
         (dolist (slot (if (symbolp group) (list group) group))
           (configuration-slot layout slot))))))
 
+(defun component-vector-p (unit value)
+  (and (simple-vector-p value)
+       (loop for elem across value
+             always (or (null elem) (configuration-layout unit elem)))))
+
 (defun configuration-role-values (unit layout object slots)
   (mapcar (lambda (slot)
             (unless (logbitp (slot-description-index slot) (funcall (class-description-bound-accessor layout) object))
               (unsupported :unbound-role "Configuration role ~S is unbound." (slot-description-name slot)))
             (let ((value (funcall (slot-description-field slot) object)))
-              (unless (or (null value) (configuration-layout unit value))
+              (unless (or (null value)
+                          (configuration-layout unit value)
+                          (component-vector-p unit value))
                 (unsupported :configuration-role
-                             "Role ~S needs an owned component or NIL, got ~S."
+                             "Role ~S needs an owned component, component vector, or NIL, got ~S."
                              (slot-description-name slot) (type-of value)))
               value))
           slots))
@@ -72,6 +80,12 @@
             (progn
               (push (cons (slot-description-name slot) allowed) (gethash object roles))
               (push (cons object allowed) (gethash (slot-description-field slot) fields))))))
+    (dolist (val values)
+      (when (and (simple-vector-p val) (plusp (length val)))
+        (let ((types (remove-duplicates
+                      (loop for elem across val
+                            collect (if (null elem) 'null (type-of elem))))))
+          (setf (gethash val (configuration-vector-roles configuration)) types))))
     values))
 
 (defun prepare-configuration (unit roots declarations)
@@ -88,7 +102,10 @@
                    (dolist (declaration declarations)
                      (when (member (first declaration) (class-description-cpl layout))
                        (dolist (group (rest declaration))
-                         (mapc #'visit (register-role-group configuration layout object group)))))))))
+                         (dolist (val (register-role-group configuration layout object group))
+                           (if (simple-vector-p val)
+                               (loop for elem across val do (visit elem))
+                               (visit val))))))))))
       (mapc #'visit roots))
     configuration))
 
@@ -137,6 +154,15 @@
      registry)
     fields))
 
+(defun role-type-check-form (configuration value-sym types)
+  (let* ((layouts (unit-plan-layouts (configuration-plan configuration)))
+         (checks (loop for type in types
+                       for layout = (find type layouts :key #'class-description-type :test #'eq)
+                       collect (cond ((eq type 'null) `(null ,value-sym))
+                                     (layout `(,(class-description-predicate layout) ,value-sym))
+                                     (t `(typep ,value-sym ',type))))))
+    (if (null (rest checks)) (first checks) `(or ,@checks))))
+
 (defun configured-slot-body (configuration plan row &optional receiver knownp)
   (let* ((field (slot-case-field row)) (body (slot-case-body row))
          (object (slot-plan-object plan)) (value (slot-plan-value plan))
@@ -152,9 +178,18 @@
                       ,body)
               body))
         (ecase (slot-plan-operation plan)
-          (:read `(progn ,(configuration-role-guard configuration roles object)
-                         ,(if (= (length values) 1) (configured-value configuration (first values))
-                              `(the (or ,@types) (,field ,object)))))
+          (:read (if (= (length values) 1)
+                     `(progn ,(configuration-role-guard configuration roles object)
+                             ,(configured-value configuration (first values)))
+                     (let ((result-type (if (null (rest types)) (first types) `(or ,@types))))
+                       (if (= (length roles) 1)
+                           `(progn ,(configuration-role-guard configuration roles object)
+                                   (the ,result-type (,field ,object)))
+                           (let ((val (gensym "ROLE-VAL")))
+                             `(let ((,val (,field ,object)))
+                                (unless ,(role-type-check-form configuration val types)
+                                  (error "Role value is outside sealed component types."))
+                                (the ,result-type ,val)))))))
           (:boundp `(progn ,(configuration-role-guard configuration roles object) t))
           (:unbind `(error "Cannot unbind a sealed component role."))
           (:write `(progn ,(configuration-role-guard configuration roles object

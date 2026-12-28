@@ -161,7 +161,11 @@
                                   ;; A singleton role is an identity guarantee,
                                   ;; unlike an ordinary mutable field's value.
                                   ((null (rest values)) (literal-fact (first values)))
-                                  (t (make-fact :type `(or ,@(mapcar (lambda (value) (class-name (class-of value))) values))))))
+                                  (t (let ((types (remove-duplicates
+                                                   (mapcar (lambda (value)
+                                                             (if (null value) 'null (class-name (class-of value))))
+                                                           values))))
+                                       (make-fact :type (if (null (rest types)) (first types) (cons 'or types)))))))
                      (:write (first facts))
                      (:unbind (nth object-index facts))
                      (otherwise (make-fact :type 'boolean)))))
@@ -206,11 +210,43 @@
     (audit-native-callbacks configuration name arguments facts)
     (values (cons name arguments) (make-fact :type 'boolean))))
 
+(defparameter *cl-type-predicates*
+  '((functionp . function) (consp . cons) (symbolp . symbol)
+    (integerp . integer) (numberp . number) (vectorp . vector)
+    (simple-vector-p . simple-vector) (stringp . string) (listp . list)
+    (characterp . character) (bit-vector-p . bit-vector)
+    (simple-bit-vector-p . simple-bit-vector) (arrayp . array)))
+
 (defun specialize-native-call (configuration name arguments facts)
   (audit-native-callbacks configuration name arguments facts)
-  (let ((layout (when (and (symbolp name) (= (length facts) 1))
-                  (find name (unit-plan-layouts (configuration-plan configuration))
-                        :key #'class-description-predicate :test #'eq))))
+  (let* ((unary (and (symbolp name) (= (length facts) 1)))
+         (layout (when unary
+                   (find name (unit-plan-layouts (configuration-plan configuration))
+                         :key #'class-description-predicate :test #'eq)))
+         (cl-pred (when (and unary (not layout))
+                    (cdr (assoc name *cl-type-predicates* :test #'eq)))))
+    (when cl-pred
+      (let ((arg-type (fact-type (first facts))))
+        (cond ((and (not (subtypep arg-type nil)) (subtypep arg-type cl-pred))
+               (return-from specialize-native-call
+                 (values `(progn ,@arguments t) (literal-fact t))))
+              ((and (not (subtypep arg-type nil))
+                    (subtypep `(and ,arg-type ,cl-pred) nil))
+               (return-from specialize-native-call
+                 (values `(progn ,@arguments nil) (literal-fact nil)))))))
+    (when (and (member name '(svref aref)) (= (length facts) 2)
+               (fact-known (first facts)) (simple-vector-p (fact-value (first facts))))
+      (let ((elem-types (gethash (fact-value (first facts))
+                                 (configuration-vector-roles configuration))))
+        (when elem-types
+          (let ((elem (gensym "ROLE-ELEM"))
+                (result-type (if (null (rest elem-types)) (first elem-types) `(or ,@elem-types))))
+            (return-from specialize-native-call
+              (values `(let ((,elem (,name ,@arguments)))
+                         (unless ,(role-type-check-form configuration elem elem-types)
+                           (error "Component vector element is outside sealed component types."))
+                         (the ,result-type ,elem))
+                      (make-fact :type result-type)))))))
     (values (if (consp name) `(funcall #',name ,@arguments) (cons name arguments))
             (cond ((eq name 'identity) (or (first facts) (make-fact)))
                   (layout
@@ -222,6 +258,7 @@
                                  (subtypep `(and ,arg-type ,layout-type) nil))
                             (literal-fact nil))
                            (t (make-fact :type 'boolean)))))
+                  (cl-pred (make-fact :type 'boolean))
                   ((and (member name '(eq eql not null)) (every #'fact-known facts))
                    (literal-fact (apply (fdefinition name) (mapcar #'fact-value facts))))
                   ((member name '(eq eql not null typep)) (make-fact :type 'boolean))

@@ -2,7 +2,7 @@
 
 ;;; A binding keeps its admitted facts; a generation owns only compiled code.
 ;;; Returned bridges never change identity when cold publication replaces code.
-(defstruct configured-binding name entry arguments roles fields generation)
+(defstruct configured-binding name entry arguments roles fields vector-roles generation)
 (defstruct configured-generation package function mutations)
 
 ;; Keep post-commit housekeeping behind its own callable boundary.
@@ -82,7 +82,9 @@
                                        (incf *configuration-sequence*)) :use '("COMMON-LISP")))
          (configuration (make-configuration
                          :unit unit :roles (configured-binding-roles binding)
-                         :fields (configured-binding-fields binding) :write-fields write-fields
+                         :fields (configured-binding-fields binding)
+                         :vector-roles (configured-binding-vector-roles binding)
+                         :write-fields write-fields
                          :entry (intern "%IMPLEMENTATION" package)))
          (*configuration* configuration)
          (success nil))
@@ -189,7 +191,8 @@ function is host-local and has no independent configured-image export."
                                 :use '("COMMON-LISP")))
          (binding (make-configured-binding
                    :name (intern "%BOUND-ENTRY" package) :entry entry :arguments (copy-list arguments)
-                   :roles (configuration-roles configuration) :fields (configuration-fields configuration)))
+                   :roles (configuration-roles configuration) :fields (configuration-fields configuration)
+                   :vector-roles (configuration-vector-roles configuration)))
          (generations nil) (compiled nil) (staged nil) (success nil))
     (unwind-protect
          (progn

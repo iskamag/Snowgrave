@@ -221,10 +221,13 @@
           (symbolp (second form)) (env-lookup environment (second form))
           (not (assoc (first form) (env-functions environment) :test #'equal)))
      (let ((layout (find (first form) (unit-plan-layouts (configuration-plan configuration))
-                         :key #'class-description-predicate :test #'eq)))
-       (when layout
-         (let ((type (class-description-type layout)))
-           (values (second form) type `(not ,type))))))
+                         :key #'class-description-predicate :test #'eq))
+           (cl-pred (cdr (assoc (first form) *cl-type-predicates* :test #'eq))))
+       (cond (layout
+              (let ((type (class-description-type layout)))
+                (values (second form) type `(not ,type))))
+             (cl-pred
+              (values (second form) cl-pred `(not ,cl-pred))))))
     ((and (eq (first form) 'the) (= (length form) 3))
      (test-type-refinement configuration (third form) environment))
     ((and (eq (first form) 'if)
