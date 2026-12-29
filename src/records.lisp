@@ -3,10 +3,13 @@
 ;;; The MOP supplies effective slots and precedence. Runtime instances are
 ;;; ordinary structures; the compiler descriptions below never enter them.
 
+(defconstant +record-bound-word-bits+ 60)
+
 (defstruct slot-description
-  name field index type storage-type storage-initform initargs initform initform-p)
+  name field index type storage-type storage-initform initargs initform initform-p
+  (bound-accessor nil) (bound-bit nil))
 (defstruct class-description
-  name type allocator constructor predicate bound-accessor slots cpl defaults)
+  name type allocator constructor predicate (bound-accessors nil) slots cpl defaults)
 
 (defun find-record-class (build name)
   (find name (build-layouts build) :key #'class-description-name :test #'eq))
@@ -225,7 +228,6 @@
        :allocator (fresh-name build "ALLOCATE-RECORD")
        :constructor (fresh-name build "MAKE-RECORD")
        :predicate (fresh-name build "RECORD-P")
-       :bound-accessor (fresh-name build "RECORD-BOUND")
        :cpl precedence
        :defaults (loop for (key) in (closer-mop:class-default-initargs class)
                        collect (list key (source-default-initarg build precedence key)))
@@ -372,15 +374,38 @@
          (not (usage-computed-p usage :unbind))
          (not (usage-slot-p usage :unbind (slot-description-name slot))))))
 
+(defun assign-record-bound-bits (build)
+  "Assign per-slot bound bits only for potentially-unbound slots, partitioned
+into 60-bit fixnum words so always-bound classes omit RECORD-BOUND completely
+and classes with >60 potentially-unbound slots never allocate bignums."
+  (dolist (description (build-layouts build))
+    (let ((words nil)
+          (bit-index 0))
+      (dolist (slot (class-description-slots description))
+        (if (slot-always-bound-p build slot)
+            (setf (slot-description-bound-accessor slot) nil
+                  (slot-description-bound-bit slot) nil)
+            (let* ((word-idx (floor bit-index +record-bound-word-bits+))
+                   (bit (mod bit-index +record-bound-word-bits+)))
+              (when (= word-idx (length words))
+                (push (cons (fresh-name build "RECORD-BOUND") 0) words))
+              (let ((word (first words)))
+                (incf (cdr word))
+                (setf (slot-description-bound-accessor slot) (car word)
+                      (slot-description-bound-bit slot) bit))
+              (incf bit-index))))
+      (setf (class-description-bound-accessors description) (nreverse words)))))
+
 (defun record-slot-body (build description slot operation object value)
-  (let* ((index (slot-description-index slot))
-         (bound `(,(class-description-bound-accessor description) ,object))
-         (access `(,(slot-description-field slot) ,object))
-         (always-bound (slot-always-bound-p build slot)))
+  (declare (ignore description))
+  (let* ((bound-acc (slot-description-bound-accessor slot))
+         (bound-bit (slot-description-bound-bit slot))
+         (bound (when bound-acc `(,bound-acc ,object)))
+         (access `(,(slot-description-field slot) ,object)))
     (ecase operation
-      (:read (if always-bound
+      (:read (if (null bound-acc)
                  (record-bound-read-form build slot access)
-                 `(if (logbitp ,index ,bound)
+                 `(if (logbitp ,bound-bit ,bound)
                       ,(record-bound-read-form build slot access)
                       (,(closed-name build '%record-unbound)
                        ,object ',(slot-description-name slot)))))
@@ -390,11 +415,17 @@
             ,@(unless (trivial-slot-type-p type)
                 `((unless ,(closed-slot-type-test build type value)
                     (error 'type-error :datum ,value :expected-type ',type))))
-            (setf ,access ,value ,bound (logior ,bound ,(ash 1 index)))
+            ,(if bound-acc
+                 `(setf ,access ,value ,bound (logior ,bound ,(ash 1 bound-bit)))
+                 `(setf ,access ,value))
             ,value)))
-      (:boundp (if always-bound t `(logbitp ,index ,bound)))
-      (:unbind `(progn (setf ,access ,(slot-description-storage-initform slot)
-                            ,bound (logandc2 ,bound ,(ash 1 index))) ,object)))))
+      (:boundp (if (null bound-acc) t `(logbitp ,bound-bit ,bound)))
+      (:unbind
+       (if bound-acc
+           `(progn (setf ,access ,(slot-description-storage-initform slot)
+                         ,bound (logandc2 ,bound ,(ash 1 bound-bit)))
+                   ,object)
+           `(progn (setf ,access ,(slot-description-storage-initform slot)) ,object))))))
 
 (defun emit-record-slot-errors (build)
   ;; One slow path retains the complete condition/restart behavior. Repeating
@@ -452,8 +483,8 @@
                                               declared-type
                                               t)
                               :declared-type declared-type
-                              :index (slot-description-index field)
-                              :bound-accessor (class-description-bound-accessor description)
+                              :index (or (slot-description-bound-bit field) 0)
+                              :bound-accessor (slot-description-bound-accessor field)
                               :never-unbound-p never-unbound
                               :body (record-slot-body build description field operation object value))))))
         (push (make-slot-plan :name (record-slot-function build operation slot)
@@ -547,8 +578,8 @@
                  (:constructor ,(class-description-allocator description) ())
                  (:predicate ,(class-description-predicate description))
                  (:copier nil) (:conc-name nil))
-      (,(class-description-bound-accessor description) 0
-       :type (unsigned-byte ,(max 1 (length (class-description-slots description)))))
+      ,@(loop for (acc . width) in (class-description-bound-accessors description)
+              collect `(,acc 0 :type (unsigned-byte ,width)))
       ,@(mapcar (lambda (slot)
                   `(,(slot-description-field slot) ,(slot-description-storage-initform slot)
                     :type ,(slot-description-storage-type slot)))

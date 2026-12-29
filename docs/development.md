@@ -84,7 +84,9 @@ Public entries accept required, `&optional`, and `&key` parameters with one
 declared domain per required parameter.
 Classes use standard metaclasses, instance slots, and stock initialization.
 
-Method combinations may be standard or use an owned short-form definition.
+Method combinations may be `standard`, any ANSI CL built-in short combination
+(`+`, `and`, `append`, `list`, `max`, `min`, `nconc`, `or`, `progn`), or an
+owned short-form definition.
 Short combinations support primary ordering, around methods, single-method
 identity, and function or macro operators. Owned combining helpers use closed
 bindings, and their writes obey role seals. Macro operators receive the original
@@ -94,10 +96,14 @@ zero-argument calls. EQL specializers, custom initialization protocols, and
 unresolved native-class intersections are rejected.
 
 Records preserve logical class membership, slot boundness, checked stores,
-and the admitted metadata queries. Physical CLOS/structure observations and
-unsupported representation-sensitive operations are rejected. General closing
-retains finite method selection. Closing executes source initialization in both
-namespaces, so use trusted source with deliberate initialization effects.
+and the admitted metadata queries. Classes whose slots are all always-bound
+(`:initform` present and no reachable `slot-makunbound`) omit `RECORD-BOUND`
+fields and bound-bit writes entirely; potentially-unbound slots are packed
+into 60-bit fixnum mask words so wide classes never allocate bignums.
+Physical CLOS/structure observations and unsupported representation-sensitive
+operations are rejected. General closing retains finite method selection.
+Closing executes source initialization in both namespaces, so use trusted
+source with deliberate initialization effects.
 
 ## Configured entries
 
@@ -105,8 +111,12 @@ namespaces, so use trusted source with deliberate initialization effects.
 `:roles` declarations seal component identities; an exchange group admits the
 identities initially present in its slots. Ordinary data stays mutable and is
 never sampled to justify method selection. All method and physical-slot choices
-must resolve before compilation. Component construction, unresolved callbacks,
-escaping owned callables, and authored load-time code are rejected.
+must resolve before compilation. Downward (`dynamic-extent`) lexical closures
+and local `flet`/`labels` function references passed into owned helpers,
+generics, or self-recursive traversal helpers specialize directly into the
+caller's lexical scope (with alpha-renaming hygiene and 0-byte closure elision);
+component construction, unresolved callbacks, upward/escaping closures, and
+authored load-time code are rejected.
 
 Adding a seal updates ordinary writers and previously returned configured
 functions. Affected implementations are compiled from their original argument

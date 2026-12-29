@@ -5,20 +5,28 @@
 ;;; inspecting a host-specific effective-method function or compiler closure.
 (defvar *composition-source* :inactive)
 
+(defparameter *builtin-short-method-combinations*
+  '((+ . t) (and . t) (append . nil) (list . nil) (max . t)
+    (min . t) (nconc . nil) (or . t) (progn . t)))
+
 (defun source-method-combination (build generic)
   (let* ((definition (find-source-definition build 'defgeneric generic))
          (specification (or (rest (assoc :method-combination (cdddr definition))) '(standard)))
          (name (first specification))
          (order (if (rest specification) (second specification) :most-specific-first)))
     (if (equal specification '(standard)) specification
-        (let ((source (find-source-definition build 'define-method-combination name)))
-          (unless (and source (<= (length specification) 2)
+        (let ((source (find-source-definition build 'define-method-combination name))
+              (builtin (assoc name *builtin-short-method-combinations* :test #'eq)))
+          (unless (and (or source builtin)
+                       (<= (length specification) 2)
                        (member order
                                '(:most-specific-first :most-specific-last)))
-            (unsupported :method-combination "~S needs an owned short method combination." generic))
-          (list 'source-short name (getf (cddr source) :operator name)
-                (getf (cddr source) :identity-with-one-argument)
-                order)))))
+            (unsupported :method-combination "~S needs an owned or built-in short method combination." generic))
+          (if source
+              (list 'source-short name (getf (cddr source) :operator name)
+                    (getf (cddr source) :identity-with-one-argument)
+                    order)
+              (list 'source-short name name (cdr builtin) order))))))
 
 (defun open-method-combination (build generic)
   (let ((specification (source-method-combination build generic)))

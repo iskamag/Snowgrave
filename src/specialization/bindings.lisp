@@ -95,10 +95,377 @@
     (multiple-value-bind (body fact) (specialize-body configuration (cddr form) inner)
       (values `(lambda ,lambda-list ,@body) fact))))
 
+(defvar *downward-recursive-targets* nil)
+
+(defun alpha-rename-lambda (definition special-vars)
+  "Alpha-rename every lexical variable, local function, block, and tagbody tag
+introduced by DEFINITION (a (LAMBDA-LIST . BODY) pair) so inlining a higher-order
+helper into a caller's lexical scope can never shadow or capture free variables,
+blocks, or tags referenced by a downward lexical closure."
+  (labels ((special-p (sym body-specials)
+             (or (member sym special-vars :test #'eq)
+                 (member sym body-specials :test #'eq)
+                 (eq (cl-environments:variable-information sym nil) :special)))
+           (body-specials (forms)
+             (declared-special-variables forms))
+           (rename-decl (decl vmap fmap)
+             (flet ((rename-var (v) (if (symbolp v) (or (cdr (assoc v vmap :test #'eq)) v) v))
+                    (rename-fn (f) (or (cdr (assoc f fmap :test #'equal)) f)))
+               (cons 'declare
+                     (mapcar (lambda (spec)
+                               (cond ((not (consp spec)) spec)
+                                     ((member (first spec) '(special optimize declaration))
+                                      spec)
+                                     ((member (first spec) '(inline notinline))
+                                      (cons (first spec) (mapcar #'rename-fn (rest spec))))
+                                     ((eq (first spec) 'ftype)
+                                      (list* 'ftype (second spec) (mapcar #'rename-fn (cddr spec))))
+                                     ((member (first spec) '(ignore ignorable dynamic-extent))
+                                      (cons (first spec)
+                                            (mapcar (lambda (v)
+                                                      (cond ((symbolp v) (rename-var v))
+                                                            ((and (consp v) (eq (first v) 'function))
+                                                             `(function ,(rename-fn (second v))))
+                                                            (t v)))
+                                                    (rest spec))))
+                                     ((eq (first spec) 'type)
+                                      (list* 'type (second spec) (mapcar #'rename-var (cddr spec))))
+                                     ((and (every #'symbolp (rest spec))
+                                           (not (and (symbolp (first spec))
+                                                     (member (symbol-name (first spec))
+                                                             '("MUFFLE-CONDITIONS" "UNMUFFLE-CONDITIONS"
+                                                               "MAYBE-INLINE" "INHIBIT-WARNINGS")
+                                                             :test #'string=))))
+                                      (cons (first spec) (mapcar #'rename-var (rest spec))))
+                                     (t spec)))
+                             (rest decl)))))
+           (rename-body (forms vmap fmap bmap tmap)
+             (multiple-value-bind (prefix exec) (body-parts forms)
+               (let* ((specs (body-specials forms))
+                      (inner-vmap (remove-if (lambda (pair) (member (car pair) specs :test #'eq)) vmap)))
+                 (append (mapcar (lambda (p)
+                                   (if (and (consp p) (eq (first p) 'declare))
+                                       (rename-decl p inner-vmap fmap)
+                                       p))
+                                 prefix)
+                         (mapcar (lambda (e) (walk e inner-vmap fmap bmap tmap)) exec)))))
+           (bind-var (sym vmap specs)
+             (if (or (null sym) (special-p sym specs))
+                 (values sym (remove sym vmap :key #'car :test #'eq))
+                 (let ((fresh (gensym (symbol-name sym))))
+                   (values fresh (acons sym fresh vmap)))))
+           (rename-lambda-list (ll vmap fmap bmap tmap specs)
+             (let ((cur-vmap vmap) (mode :required) (out nil))
+               (dolist (item ll (values (nreverse out) cur-vmap))
+                 (cond
+                   ((member item lambda-list-keywords)
+                    (setf mode item)
+                    (push item out))
+                   ((member mode '(:required &rest))
+                    (multiple-value-bind (fresh next) (bind-var item cur-vmap specs)
+                      (setf cur-vmap next)
+                      (push fresh out)))
+                   ((member mode '(&optional &aux))
+                    (let* ((var (if (consp item) (first item) item))
+                           (has-init (and (consp item) (consp (rest item))))
+                           (init (when has-init (walk (second item) cur-vmap fmap bmap tmap)))
+                           (has-sup (and (consp item) (cddr item)))
+                           (sup (when has-sup (third item))))
+                      (multiple-value-bind (fvar next1) (bind-var var cur-vmap specs)
+                        (setf cur-vmap next1)
+                        (if has-sup
+                            (multiple-value-bind (fsup next2) (bind-var sup cur-vmap specs)
+                              (setf cur-vmap next2)
+                              (push (list fvar init fsup) out))
+                            (push (if has-init (list fvar init) fvar) out)))))
+                   ((eq mode '&key)
+                    (let* ((spec (if (consp item) (first item) item))
+                           (kw (if (consp spec) (first spec) (intern (symbol-name spec) :keyword)))
+                           (var (if (consp spec) (second spec) spec))
+                           (has-init (and (consp item) (consp (rest item))))
+                           (init (when has-init (walk (second item) cur-vmap fmap bmap tmap)))
+                           (has-sup (and (consp item) (cddr item)))
+                           (sup (when has-sup (third item))))
+                      (multiple-value-bind (fvar next1) (bind-var var cur-vmap specs)
+                        (setf cur-vmap next1)
+                        (if has-sup
+                            (multiple-value-bind (fsup next2) (bind-var sup cur-vmap specs)
+                              (setf cur-vmap next2)
+                              (push (list (list kw fvar) init fsup) out))
+                            (push (if has-init (list (list kw fvar) init) (list (list kw fvar))) out)))))
+                   (t (push item out))))))
+           (rename-lambda (ll body vmap fmap bmap tmap)
+             (let ((specs (body-specials body)))
+               (multiple-value-bind (new-ll inner-vmap)
+                   (rename-lambda-list ll vmap fmap bmap tmap specs)
+                 (cons new-ll (rename-body body inner-vmap fmap bmap tmap)))))
+           (walk (node vmap fmap bmap tmap)
+             (cond
+               ((symbolp node) (or (cdr (assoc node vmap :test #'eq)) node))
+               ((atom node) node)
+               (t
+                (case (first node)
+                  ((quote load-time-value declare) node)
+                  (function
+                   (let ((target (second node)))
+                     (cond ((and (consp target) (eq (first target) 'lambda))
+                            `(function (lambda ,@(rename-lambda (second target) (cddr target)
+                                                                vmap fmap bmap tmap))))
+                           ((assoc target fmap :test #'equal)
+                            `(function ,(cdr (assoc target fmap :test #'equal))))
+                           (t node))))
+                  (lambda
+                   `(lambda ,@(rename-lambda (second node) (cddr node) vmap fmap bmap tmap)))
+                  (let
+                   (let* ((specs (body-specials (cddr node)))
+                          (inner-vmap vmap)
+                          (bindings
+                            (loop for b in (second node)
+                                  for var = (if (consp b) (first b) b)
+                                  for has-init = (and (consp b) (consp (rest b)))
+                                  for init = (when has-init (walk (second b) vmap fmap bmap tmap))
+                                  collect (multiple-value-bind (fresh next) (bind-var var inner-vmap specs)
+                                            (setf inner-vmap next)
+                                            (if has-init (list fresh init) fresh)))))
+                     `(let ,bindings ,@(rename-body (cddr node) inner-vmap fmap bmap tmap))))
+                  (let*
+                   (let* ((specs (body-specials (cddr node)))
+                          (inner-vmap vmap)
+                          (bindings
+                            (loop for b in (second node)
+                                  for var = (if (consp b) (first b) b)
+                                  for has-init = (and (consp b) (consp (rest b)))
+                                  for init = (when has-init (walk (second b) inner-vmap fmap bmap tmap))
+                                  collect (multiple-value-bind (fresh next) (bind-var var inner-vmap specs)
+                                            (setf inner-vmap next)
+                                            (if has-init (list fresh init) fresh)))))
+                     `(let* ,bindings ,@(rename-body (cddr node) inner-vmap fmap bmap tmap))))
+                  (multiple-value-bind
+                   (let* ((specs (body-specials (cdddr node)))
+                          (val (walk (third node) vmap fmap bmap tmap))
+                          (inner-vmap vmap)
+                          (vars (loop for var in (second node)
+                                      collect (multiple-value-bind (fresh next) (bind-var var inner-vmap specs)
+                                                (setf inner-vmap next)
+                                                fresh))))
+                     `(multiple-value-bind ,vars ,val
+                        ,@(rename-body (cdddr node) inner-vmap fmap bmap tmap))))
+                  ((flet labels)
+                   (let* ((labelsp (eq (first node) 'labels))
+                          (new-pairs (loop for fn in (second node)
+                                           for fname = (first fn)
+                                           collect (cons fname
+                                                         (if (consp fname)
+                                                             (list 'setf (gensym (symbol-name (second fname))))
+                                                             (gensym (symbol-name fname))))))
+                          (inner-fmap (append new-pairs fmap))
+                          (def-fmap (if labelsp inner-fmap fmap))
+                          (defs (loop for fn in (second node)
+                                      for pair in new-pairs
+                                      collect (cons (cdr pair)
+                                                    (rename-lambda (second fn) (cddr fn)
+                                                                   vmap def-fmap bmap tmap)))))
+                     `(,(first node) ,defs ,@(rename-body (cddr node) vmap inner-fmap bmap tmap))))
+                  (block
+                   (let* ((bname (second node))
+                          (fresh (gensym (if bname (symbol-name bname) "NIL-BLK")))
+                          (inner-bmap (acons bname fresh bmap)))
+                     `(block ,fresh ,@(mapcar (lambda (e) (walk e vmap fmap inner-bmap tmap)) (cddr node)))))
+                  (return-from
+                   (let ((mapped (or (cdr (assoc (second node) bmap :test #'eq)) (second node))))
+                     `(return-from ,mapped ,@(mapcar (lambda (e) (walk e vmap fmap bmap tmap)) (cddr node)))))
+                  (tagbody
+                   (let* ((tags (loop for item in (rest node)
+                                      when (atom item)
+                                        collect (cons item (gensym "TAG"))))
+                          (inner-tmap (append tags tmap)))
+                     `(tagbody ,@(mapcar (lambda (item)
+                                           (if (atom item)
+                                               (cdr (assoc item tags :test #'eql))
+                                               (walk item vmap fmap bmap inner-tmap)))
+                                         (rest node)))))
+                  (go
+                   (let ((mapped (or (cdr (assoc (second node) tmap :test #'eql)) (second node))))
+                     `(go ,mapped)))
+                  (locally
+                   `(locally ,@(rename-body (rest node) vmap fmap bmap tmap)))
+                  (the
+                   `(the ,(second node) ,(walk (third node) vmap fmap bmap tmap)))
+                  (setq
+                   `(setq ,@(loop for (var val) on (rest node) by #'cddr
+                                  append (list (or (cdr (assoc var vmap :test #'eq)) var)
+                                               (walk val vmap fmap bmap tmap)))))
+                  (setf
+                   `(setf ,@(loop for (place val) on (rest node) by #'cddr
+                                  append (list (if (consp place)
+                                                   (cons (first place)
+                                                         (mapcar (lambda (p) (walk p vmap fmap bmap tmap)) (rest place)))
+                                                   (or (cdr (assoc place vmap :test #'eq)) place))
+                                               (walk val vmap fmap bmap tmap)))))
+                  ((handler-bind restart-bind)
+                   `(,(first node)
+                     ,(loop for (name val . opts) in (second node)
+                            collect `(,name ,(walk val vmap fmap bmap tmap)
+                                            ,@(loop for (k v) on opts by #'cddr
+                                                    append (list k (walk v vmap fmap bmap tmap)))))
+                     ,@(rename-body (cddr node) vmap fmap bmap tmap)))
+                  (handler-case
+                   `(handler-case ,(walk (second node) vmap fmap bmap tmap)
+                      ,@(loop for (type ll . forms) in (cddr node)
+                              collect (cons type (rename-lambda ll forms vmap fmap bmap tmap)))))
+                  (restart-case
+                   `(restart-case ,(walk (second node) vmap fmap bmap tmap)
+                      ,@(loop for (name ll . forms) in (cddr node)
+                              collect (let ((opts nil))
+                                        (loop while (keywordp (first forms))
+                                              do (push (pop forms) opts)
+                                                 (push (walk (pop forms) vmap fmap bmap tmap) opts))
+                                        (let ((r (rename-lambda ll forms vmap fmap bmap tmap)))
+                                          `(,name ,(first r) ,@(nreverse opts) ,@(rest r)))))))
+                  (check-type
+                   `(check-type ,(walk (second node) vmap fmap bmap tmap) ,(third node) ,@(cdddr node)))
+                  (assert
+                   `(assert ,(walk (second node) vmap fmap bmap tmap)
+                            ,(mapcar (lambda (p) (walk p vmap fmap bmap tmap)) (third node))
+                            ,@(mapcar (lambda (a) (walk a vmap fmap bmap tmap)) (cdddr node))))
+                  (otherwise
+                   (let* ((op (first node))
+                          (mapped-op (if (consp op)
+                                         (walk op vmap fmap bmap tmap)
+                                         (or (cdr (assoc op fmap :test #'equal)) op))))
+                     (cons mapped-op
+                           (mapcar (lambda (a) (walk a vmap fmap bmap tmap)) (rest node))))))))))
+    (rename-lambda (first definition) (rest definition) nil nil nil nil)))
+
+(defun normalize-closure-syntax (form)
+  "Normalize uninterned alpha-renamed gensyms to a canonical token so repeated
+closure-allocating recursion matches even after alpha-renaming."
+  (cond ((consp form)
+         (cons (normalize-closure-syntax (car form))
+               (normalize-closure-syntax (cdr form))))
+        ((and (symbolp form) (null (symbol-package form))) :%gensym)
+        (t form)))
+
+(defun downward-closure-syntax (fact)
+  (let ((callable (fact-callable fact)))
+    (cond ((lambda-source-p callable) (normalize-closure-syntax (lambda-source-form callable)))
+          ((local-source-p callable) (normalize-closure-syntax (local-source-definition callable)))
+          (t nil))))
+
+(defun specialize-downward-closure-call (configuration key-tag definition arguments facts environment
+                                         &optional block-name)
+  "Specialize a higher-order owned/local call carrying downward lexical closure arguments.
+Non-recursive helpers inline directly into the caller's lexical scope (0 bytes consed,
+mutable outer captures stay unboxed). Self-recursive helpers lower to a local LABELS
+loop right at the call site with the closure arguments eliminated."
+  (let* ((closure-mask (mapcar #'downward-closure-fact-p facts))
+         (closure-keys (loop for f in facts for cp in closure-mask
+                             collect (when cp (fact-key configuration f))))
+         (closure-syntax (loop for f in facts for cp in closure-mask
+                               collect (when cp (downward-closure-syntax f))))
+         (non-closure-args (loop for a in arguments for cp in closure-mask unless cp collect a))
+         (non-closure-facts (loop for f in facts for cp in closure-mask unless cp collect f))
+         (active (find-if (lambda (entry)
+                            (and (equal (first entry) key-tag)
+                                 (equal (second entry) closure-keys)))
+                          *downward-recursive-targets*)))
+    (when active
+      ;; Direct self-recursive call with the same downward closure(s): jump to the
+      ;; local LABELS function and record argument facts for widening.
+      (funcall (fourth active) non-closure-facts)
+      (return-from specialize-downward-closure-call
+        (values (cons (third active) non-closure-args) (make-fact))))
+    (when (or (find-if (lambda (entry)
+                         (and (equal (first entry) key-tag)
+                              (equal (fifth entry) closure-syntax)))
+                       *downward-recursive-targets*)
+              (>= (count key-tag *downward-recursive-targets* :key #'first :test #'equal) 8))
+      (unsupported :configuration-indirect-call
+                   "Recursive helper ~S constructs a different downward closure on recursive entry."
+                   key-tag))
+    (let* ((wrapped-def
+             (if block-name
+                 (multiple-value-bind (prefix exec) (body-parts (rest definition))
+                   (cons (first definition) (append prefix (list `(block ,block-name ,@exec)))))
+                 definition))
+           (renamed (alpha-rename-lambda wrapped-def
+                                         (unit-plan-special-variables (configuration-plan configuration))))
+           (local-fn (gensym "DOWNWARD-REC"))
+           (rec-used nil)
+           (rec-arg-facts nil)
+           (record-rec (lambda (f-list)
+                         (setf rec-used t)
+                         (push f-list rec-arg-facts)))
+           (entry (list key-tag closure-keys local-fn record-rec closure-syntax)))
+      (multiple-value-bind (body fact)
+          (let ((*downward-recursive-targets* (cons entry *downward-recursive-targets*)))
+            (specialize-lambda-call configuration renamed arguments facts environment nil))
+        (when (or (fact-callable fact) (fact-owned-callable fact))
+          (unsupported :configuration-indirect-call
+                       "Downward lexical closure escapes from ~S." key-tag))
+        (unless rec-used
+          (return-from specialize-downward-closure-call (values body fact)))
+        ;; Self-recursive: widen non-closure argument facts to a fixed point
+        ;; across initial + recursive calls and emit a local LABELS loop right
+        ;; at the call site with the closure parameters eliminated.
+        (labels ((widen-facts (base extra-lists)
+                   (loop for i from 0 below (length base)
+                         for f0 = (nth i base)
+                         for acc = (make-fact :type (fact-type f0)
+                                              :owned-callable (fact-owned-callable f0))
+                         do (dolist (rf extra-lists)
+                              (when (< i (length rf))
+                                (setf acc (fact-union configuration acc (nth i rf)))))
+                         collect acc)))
+          (let ((widened-non-closure (widen-facts non-closure-facts rec-arg-facts))
+                (eval-temps (loop repeat (length arguments) collect (gensym "ACTUAL"))))
+            (loop for iter from 0 to 8
+                  for cur-facts = (if (= iter 8)
+                                      (loop repeat (length non-closure-facts) collect (make-fact))
+                                      widened-non-closure)
+                  for rec-params = (loop repeat (length non-closure-facts) collect (gensym "REC-ARG"))
+                  for rec-types = (loop for p in rec-params for f in cur-facts
+                                        unless (member (fact-type f) '(t nil))
+                                          collect `(type ,(fact-type f) ,p))
+                  for pass-args = (let ((p-tail rec-params))
+                                    (loop for cp in closure-mask
+                                          collect (if cp nil (pop p-tail))))
+                  for pass-facts = (let ((f-tail cur-facts))
+                                     (loop for f in facts for cp in closure-mask
+                                           collect (if cp f (pop f-tail))))
+                  for next-rec-facts = nil
+                  for next-entry = (list key-tag closure-keys local-fn
+                                         (lambda (f-list) (push f-list next-rec-facts))
+                                         closure-syntax)
+                  do (multiple-value-bind (rec-body rec-fact)
+                         (let ((*downward-recursive-targets* (cons next-entry *downward-recursive-targets*)))
+                           (specialize-lambda-call configuration renamed pass-args pass-facts environment nil))
+                       (when (or (fact-callable rec-fact) (fact-owned-callable rec-fact))
+                         (unsupported :configuration-indirect-call
+                                      "Downward lexical closure escapes from recursive ~S." key-tag))
+                       (let ((next-widened (widen-facts cur-facts next-rec-facts)))
+                         (when (or (= iter 8)
+                                   (equal (mapcar (lambda (f) (fact-key configuration f)) next-widened)
+                                          (mapcar (lambda (f) (fact-key configuration f)) cur-facts)))
+                           (let ((non-closure-temps (loop for tmp in eval-temps for cp in closure-mask
+                                                          unless cp collect tmp)))
+                             (return
+                               (values `(let ,(mapcar #'list eval-temps arguments)
+                                          ,@(when eval-temps `((declare (ignorable ,@eval-temps))))
+                                          (labels ((,local-fn ,rec-params
+                                                     ,@(when (or rec-params rec-types)
+                                                         (list `(declare ,@(when rec-params `((ignorable ,@rec-params)))
+                                                                         ,@rec-types)))
+                                                     ,rec-body))
+                                            (,local-fn ,@non-closure-temps)))
+                                       rec-fact))))
+                         (setf widened-non-closure next-widened))))))))))
+
 (defun specialize-lambda-call (configuration definition arguments facts environment &optional block-name)
   ;; Bind the supplied prefix before defaults, with the ordinary method lambda
   ;; list's sequencing. Optional/key initforms see earlier bindings and continuations.
   (let* ((lambda-list (first definition)) (body (rest definition)) (bindings nil)
+         (ignorable-vars nil)
          (temporaries (loop repeat (length arguments) collect (gensym "ACTUAL")))
          (inner (copy-lexical-facts environment)) (mode :required) (remaining temporaries) (values facts)
          (key-pairs nil) (consumed-pairs nil) (accepted-keys nil) (allow-other-keys nil) (key-section-p nil)
@@ -111,6 +478,8 @@
     (labels ((bind (name form fact)
                (when (or (member name assigned) (member name nonlinear))
                  (audit-callable-transfer configuration fact 'mutable-binding))
+               (when (downward-closure-fact-p fact)
+                 (push name ignorable-vars))
                (push (list name form) bindings)
                (env-bind inner name
                          (cond ((or (member name nonlinear) (special-variable-p configuration name))
@@ -193,15 +562,25 @@
       (validate-keys)
       (when remaining (unsupported :configuration-arity "Too many configured arguments."))
       (multiple-value-bind (new fact) (specialize-body configuration body inner)
+        (when (downward-closure-fact-p fact)
+          (unsupported :configuration-indirect-call
+                       "Lexical closure cannot escape its defining lambda contour."))
         (env-sync-outer environment inner assigned)
         (multiple-value-bind (prefix executable) (body-parts new)
           (setf prefix (remove-if #'stringp prefix))
           (values `(let ,(mapcar #'list temporaries arguments)
                      ,@(when temporaries `((declare (ignorable ,@temporaries))))
-                     (let* ,(nreverse bindings) ,@prefix
+                     (let* ,(nreverse bindings)
+                       ,@(when ignorable-vars `((declare (ignorable ,@ignorable-vars))))
+                       ,@prefix
                        ,@(if block-name (list `(block ,block-name ,@executable)) executable))) fact))))))
 
 (defun specialize-local-call (configuration local arguments facts)
+  (when (some #'downward-closure-fact-p facts)
+    (return-from specialize-local-call
+      (specialize-downward-closure-call configuration local (local-source-definition local)
+                                        arguments facts (local-source-environment local)
+                                        (local-source-name local))))
   (let* ((scope (local-source-scope local)) (key (list local (mapcar (lambda (fact) (fact-key configuration fact)) facts)))
          (item (gethash key (local-scope-cache scope))))
     (unless item

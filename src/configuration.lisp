@@ -49,9 +49,12 @@
              always (or (null elem) (configuration-layout unit elem)))))
 
 (defun configuration-role-values (unit layout object slots)
+  (declare (ignore layout))
   (mapcar (lambda (slot)
-            (unless (logbitp (slot-description-index slot) (funcall (class-description-bound-accessor layout) object))
-              (unsupported :unbound-role "Configuration role ~S is unbound." (slot-description-name slot)))
+            (let ((bound-acc (slot-description-bound-accessor slot)))
+              (when bound-acc
+                (unless (logbitp (slot-description-bound-bit slot) (funcall bound-acc object))
+                  (unsupported :unbound-role "Configuration role ~S is unbound." (slot-description-name slot)))))
             (let ((value (funcall (slot-description-field slot) object)))
               (unless (or (null value)
                           (configuration-layout unit value)

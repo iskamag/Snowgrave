@@ -2,6 +2,8 @@
 
 ;;; Facts describe declared types and sealed identities; mutable fields are never sampled.
 
+(defvar *block-return-facts* nil)
+
 ;; Extending a contour pushes bindings onto its own slots; outer lists stay shared and unchanged.
 (defstruct (lexical-facts (:conc-name env-)) variables functions)
 (defstruct env-binding name id fact)
@@ -183,6 +185,10 @@
       (or (gethash value (configuration-identities configuration))
           (setf (gethash value (configuration-identities configuration)) (gensym "IDENTITY")))))
 
+(defun downward-closure-fact-p (fact)
+  (let ((callable (fact-callable fact)))
+    (or (lambda-source-p callable) (local-source-p callable))))
+
 (defun fact-key (configuration fact)
   (let ((callable (fact-callable fact)))
     (list (fact-type fact) (fact-known fact)
@@ -192,9 +198,11 @@
             (mapcar (lambda (v) (fact-identity-key configuration v)) (fact-role-values fact)))
           ;; Compare lambda syntax within the same contour. Do not descend into
           ;; lexical records: recursive LABELS scopes can contain cycles.
-          (if (lambda-source-p callable)
-              (list (lambda-source-form callable) (lambda-source-environment callable))
-              callable)
+          (cond ((lambda-source-p callable)
+                 (list (lambda-source-form callable) (lambda-source-environment callable)))
+                ((local-source-p callable)
+                 (fact-identity-key configuration callable))
+                (t callable))
           (fact-owned-callable fact))))
 
 (defun fact-union (configuration left right)

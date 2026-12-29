@@ -46,12 +46,13 @@
                         (list "DOCUMENTED" '(7) '((8) nil))
                         (list "DYNAMIC" '(t) '((:right) nil))
                         (list "LOCAL-DIRECT" '(7) '((8) nil))
+                        (list "LOCAL-EFFECTS" '(7) '((8) (:function)))
+                        (list "LOCAL-ALIAS" '(7) '((8) nil))
                         (list "FUNCTION-EFFECTS" '(7) '((8) (:function :argument)))))
         (destructuring-bind (name arguments expected) row
           (let ((bound (snowgrave:bind-entry unit (find-symbol name package) arguments)))
             (check (equal expected (observed-call bound nil)) "Portable configured binding failed: ~A" name))))
       (dolist (row (list (list "ANONYMOUS-ESCAPE" '(7)) (list "LOCAL-ESCAPE" '(7))
-                        (list "LOCAL-EFFECTS" '(7)) (list "LOCAL-ALIAS" '(7))
                         (list "FUNCTION-ROOT" (list #'+))
                         (list "CALL-VALUES"
                               (list (snowgrave::class-description-allocator

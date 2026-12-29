@@ -17,19 +17,27 @@
 (defun specialize-function-reference-form (configuration form environment)
   (let* ((target (second form))
          (namedp (function-name-p target))
+         (local (and namedp (cdr (assoc target (env-functions environment) :test #'equal))))
          (plan (configuration-plan configuration)))
-    (when (and namedp (assoc target (env-functions environment) :test #'equal))
-      (unsupported :configuration-indirect-call
-                   "A lexical function value needs explicit capture conversion outside a direct FUNCALL."))
-    (values form
-            (make-fact :type 'function
-                       :owned-callable (not (null (or (not namedp)
-                                                     (gethash target (configuration-functions configuration))
-                                                     (member target (unit-plan-construction-functions plan)
-                                                             :test #'equal))))
-                       :callable (if namedp target
-                                     (make-lambda-source :form target
-                                                         :environment (widen-linear-bindings environment)))))))
+    (cond
+      (local
+       ;; Downward lexical reference to a local FLET/LABELS function: carries its
+       ;; local-source fact and emits NIL (0 bytes) while escaping uses are rejected.
+       (values nil (make-fact :type 'function :owned-callable t :callable local)))
+      ((not namedp)
+       ;; Downward lexical (LAMBDA ...) closure: carries its lambda-source fact and
+       ;; emits NIL (0 bytes) so no unspecialized closure is ever allocated or reached.
+       (values nil
+               (make-fact :type 'function :owned-callable t
+                          :callable (make-lambda-source :form target
+                                                        :environment (widen-linear-bindings environment)))))
+      (t
+       (values form
+               (make-fact :type 'function
+                          :owned-callable (not (null (or (gethash target (configuration-functions configuration))
+                                                         (member target (unit-plan-construction-functions plan)
+                                                                 :test #'equal))))
+                          :callable target))))))
 
 (defun specialize-let-form (configuration form environment)
   (let* ((parallelp (eq (first form) 'let))
@@ -65,25 +73,72 @@
                         collect (multiple-value-bind (new fact)
                                     (specialize-form configuration init environment)
                                   (list name new fact (init-refinement init environment))))))
-            (let ((inner (copy-lexical-facts environment)))
+            (let ((inner (copy-lexical-facts environment))
+                  (ignorable-vars nil))
               (dolist (item evaluated)
                 (destructuring-bind (name new fact refinement) item
                   (push (list name new) bindings)
-                  (env-bind inner name (binding-fact name fact refinement))))
+                  (let ((bf (binding-fact name fact refinement)))
+                    (when (downward-closure-fact-p bf) (push name ignorable-vars))
+                    (env-bind inner name bf))))
               (multiple-value-bind (body fact) (specialize-body configuration (cddr form) inner)
+                (when (downward-closure-fact-p fact)
+                  (unsupported :configuration-indirect-call
+                               "Lexical closure cannot escape its defining LET contour."))
                 (env-sync-outer environment inner body-assigned)
-                (values `(let ,(nreverse bindings) ,@body) fact))))
-          (let ((inner (copy-lexical-facts environment)))
+                (values `(let ,(nreverse bindings)
+                           ,@(when ignorable-vars `((declare (ignorable ,@ignorable-vars))))
+                           ,@body)
+                        fact))))
+          (let ((inner (copy-lexical-facts environment))
+                (ignorable-vars nil))
             (dolist (binding (second form))
               (let ((name (if (consp binding) (first binding) binding))
                     (init (and (consp binding) (second binding))))
                 (let ((refinement (init-refinement init inner)))
                   (multiple-value-bind (new fact) (specialize-form configuration init inner)
                     (push (list name new) bindings)
-                    (env-bind inner name (binding-fact name fact refinement))))))
+                    (let ((bf (binding-fact name fact refinement)))
+                      (when (downward-closure-fact-p bf) (push name ignorable-vars))
+                      (env-bind inner name bf))))))
             (multiple-value-bind (body fact) (specialize-body configuration (cddr form) inner)
+              (when (downward-closure-fact-p fact)
+                (unsupported :configuration-indirect-call
+                             "Lexical closure cannot escape its defining LET* contour."))
               (env-sync-outer environment inner assigned)
-              (values `(let* ,(nreverse bindings) ,@body) fact)))))))
+              (values `(let* ,(nreverse bindings)
+                         ,@(when ignorable-vars `((declare (ignorable ,@ignorable-vars))))
+                         ,@body)
+                      fact)))))))
+
+(defun strip-local-function-declarations (body local-names)
+  "Remove declaration items referring to replaced local FLET/LABELS function names
+so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlined locals."
+  (multiple-value-bind (prefix exec) (body-parts body)
+    (let ((cleaned nil))
+      (dolist (item prefix)
+        (if (and (consp item) (eq (first item) 'declare))
+            (let ((specs nil))
+              (dolist (spec (rest item))
+                (cond
+                  ((not (consp spec)) (push spec specs))
+                  ((member (first spec) '(inline notinline))
+                   (let ((keep (remove-if (lambda (fn) (member fn local-names :test #'equal)) (rest spec))))
+                     (when keep (push (cons (first spec) keep) specs))))
+                  ((eq (first spec) 'ftype)
+                   (let ((keep (remove-if (lambda (fn) (member fn local-names :test #'equal)) (cddr spec))))
+                     (when keep (push (list* 'ftype (second spec) keep) specs))))
+                  ((member (first spec) '(dynamic-extent ignore ignorable))
+                   (let ((keep (remove-if (lambda (v)
+                                            (and (consp v) (eq (first v) 'function)
+                                                 (member (second v) local-names :test #'equal)))
+                                          (rest spec))))
+                     (when keep (push (cons (first spec) keep) specs))))
+                  (t (push spec specs))))
+              (when specs
+                (push (cons 'declare (nreverse specs)) cleaned)))
+            (push item cleaned)))
+      (append (nreverse cleaned) exec))))
 
 (defun specialize-local-functions-form (configuration form environment)
   (let* ((scope (make-local-scope)) (inner (copy-lexical-facts environment))
@@ -95,9 +150,15 @@
       (dolist (local locals)
         (setf (local-source-environment (cdr local)) fn-env)))
     (multiple-value-bind (body fact) (specialize-body configuration (cddr form) inner)
+      (when (downward-closure-fact-p fact)
+        (unsupported :configuration-indirect-call
+                     "Lexical closure cannot escape its defining ~S contour." (first form)))
       (env-sync-outer environment inner
                       (assigned-source-variables (cons 'progn (nth-value 1 (body-parts (cddr form))))))
-      (values `(labels ,(mapcar #'specialization-source (nreverse (local-scope-definitions scope))) ,@body) fact))))
+      (let ((cleaned-body (strip-local-function-declarations body (mapcar #'car locals))))
+        (values `(labels ,(mapcar #'specialization-source (nreverse (local-scope-definitions scope)))
+                   ,@cleaned-body)
+                fact)))))
 
 (defun specialize-setf-form (configuration form environment)
   (unless (evenp (length (rest form)))
@@ -134,6 +195,9 @@
                                             ((member name assigned) :linear)
                                             (t nil)))))
       (multiple-value-bind (body result) (specialize-body configuration (cdddr form) inner)
+        (when (downward-closure-fact-p result)
+          (unsupported :configuration-indirect-call
+                       "Lexical closure cannot escape its defining MULTIPLE-VALUE-BIND contour."))
         (env-sync-outer environment inner assigned)
         (values `(multiple-value-bind ,(second form) ,value ,@body) result)))))
 
@@ -156,7 +220,7 @@
                (audit-callable-transfer configuration (make-fact :callable callee) 'multiple-value-call)
                (audit-native-callbacks configuration callee new argument-facts)
                (values `(multiple-value-call (progn ,function (function ,callee)) ,@new) (make-fact)))
-              ((direct-lambda-reference-p callee (second form))
+              ((lambda-source-p callee)
                (multiple-value-bind (lambda-form result)
                    (specialize-lambda-source configuration (lambda-source-form callee) (lambda-source-environment callee))
                  (values `(multiple-value-call (function ,lambda-form) ,@new) result)))
@@ -178,9 +242,11 @@
               (cond ((and callee (function-name-p callee))
                      (specialize-known-call configuration callee arguments facts
                                             (and (fact-callable fact) environment)))
-                    ((direct-lambda-reference-p callee operand)
+                    ((lambda-source-p callee)
                      (specialize-lambda-call configuration (rest (lambda-source-form callee)) arguments facts
                                              (lambda-source-environment callee)))
+                    ((local-source-p callee)
+                     (specialize-local-call configuration callee arguments facts))
                     (t (unsupported :configuration-indirect-call "Unresolved or escaping lexical function value.")))
             ;; Preserve effects in the function operand before argument evaluation.
             (values (if (or (symbolp operand) (and (consp operand) (eq (first operand) 'function)))
@@ -305,13 +371,83 @@
        (when (and var (or pos neg))
          (list (list var pos neg)))))))
 
-(defun refine-branch-environment (configuration environment var type &key known value)
+(defun branch-may-invoke-closure-p (form environment)
+  ;; Conservative check: could FORM invoke a lexical closure or non-local
+  ;; control flow that might mutate a :nonlinear lexical variable?
+  (let ((found nil))
+    (labels ((walk (node)
+               (when found (return-from walk))
+               (cond
+                 ((symbolp node)
+                  (let ((fact (env-variable-fact environment node)))
+                    (when (and fact
+                               (or (fact-callable fact)
+                                   (fact-owned-callable fact)
+                                   (downward-closure-fact-p fact)
+                                   (and (not (eq (fact-type fact) t))
+                                        (subtypep (fact-type fact) 'function))))
+                      (setf found t))))
+                 ((consp node)
+                  (let ((head (first node)))
+                    (case head
+                      ((quote load-time-value declare) nil)
+                      ((apply lambda tagbody go flet labels
+                        handler-bind handler-case restart-bind restart-case)
+                       (setf found t))
+                      (function
+                       (let ((target (second node)))
+                         (when (or (and (consp target) (eq (first target) 'lambda))
+                                   (assoc target (env-functions environment) :test #'equal))
+                           (setf found t))))
+                      (funcall
+                       (let ((callee (second node)))
+                         (if (and (consp callee) (eq (first callee) 'function)
+                                  (function-name-p (second callee))
+                                  (not (assoc (second callee) (env-functions environment) :test #'equal)))
+                             (dolist (sub (cddr node)) (walk sub))
+                             (setf found t))))
+                      ((let let*)
+                       (dolist (binding (second node))
+                         (when (consp binding) (walk (second binding))))
+                       (dolist (sub (cddr node)) (walk sub)))
+                      ((setq setf)
+                       (loop for (place val) on (rest node) by #'cddr
+                             do (when (consp place) (dolist (sub (rest place)) (walk sub)))
+                                (walk val)))
+                      (multiple-value-bind
+                       (walk (third node))
+                       (dolist (sub (cdddr node)) (walk sub)))
+                      ((the return-from)
+                       (walk (third node)))
+                      (block
+                       (dolist (sub (cddr node)) (walk sub)))
+                      (otherwise
+                       (when (or (consp head)
+                                 (assoc head (env-functions environment) :test #'equal))
+                         (setf found t))
+                       (dolist (sub (rest node)) (walk sub)))))))))
+      (walk form))
+    found))
+
+(defun restore-nonlinear-variables (base-vars branch-vars)
+  (loop for item in branch-vars
+        for base = (find (env-binding-id item) base-vars :key #'env-binding-id :test #'eq)
+        collect (if (and base (eq (fact-mutable (env-binding-fact base)) :nonlinear))
+                    base
+                    item)))
+
+(defun refine-branch-environment (configuration environment var type
+                                  &key known value branch-form test-may-invoke-closure)
   (let* ((copy (copy-lexical-facts environment))
          (binding (env-lookup copy var))
          (old (and binding (env-binding-fact binding))))
     (when (and old
-               (not (eq (fact-mutable old) :nonlinear))
-               (not (special-variable-p configuration var)))
+               (not (special-variable-p configuration var))
+               (or (not (eq (fact-mutable old) :nonlinear))
+                   (and branch-form
+                        (not test-may-invoke-closure)
+                        (not (member var (assigned-source-variables branch-form) :test #'eq))
+                        (not (branch-may-invoke-closure-p branch-form environment)))))
       (let ((new-type (refined-fact-type old type)))
         (when (and new-type (not (subtypep new-type nil)))
           (env-update copy var
@@ -356,6 +492,7 @@
         (t
          (let* ((base-vars (env-variables environment))
                 (test-assigned (assigned-source-variables (second form)))
+                (test-may-invoke-closure (branch-may-invoke-closure-p (second form) environment))
                 (refinements (remove-if (lambda (item) (member (first item) test-assigned :test #'eq))
                                         (collect-test-refinements configuration (second form) environment)))
                 (then-env (copy-lexical-facts environment))
@@ -364,20 +501,26 @@
              (destructuring-bind (var pos neg) item
                (when pos
                  (setf then-env (refine-branch-environment configuration then-env var pos
-                                                           :known (eq pos 'null) :value nil)))
+                                                           :known (eq pos 'null) :value nil
+                                                           :branch-form (third form)
+                                                           :test-may-invoke-closure test-may-invoke-closure)))
                (when neg
                  (setf else-env (refine-branch-environment configuration else-env var neg
-                                                           :known (eq neg 'null) :value nil)))))
+                                                           :known (eq neg 'null) :value nil
+                                                           :branch-form (fourth form)
+                                                           :test-may-invoke-closure test-may-invoke-closure)))))
            (multiple-value-bind (yes left) (specialize-form configuration (third form) then-env)
              (multiple-value-bind (no right) (specialize-form configuration (fourth form) else-env)
                (let ((then-div (form-diverges-p (third form) then-env))
                      (else-div (form-diverges-p (fourth form) else-env)))
                  (cond
                    ((and else-div (not then-div))
-                    (setf (env-variables environment) (env-variables then-env))
+                    (setf (env-variables environment)
+                          (restore-nonlinear-variables base-vars (env-variables then-env)))
                     (values `(if ,test ,yes ,no) left))
                    ((and then-div (not else-div))
-                    (setf (env-variables environment) (env-variables else-env))
+                    (setf (env-variables environment)
+                          (restore-nonlinear-variables base-vars (env-variables else-env)))
                     (values `(if ,test ,yes ,no) right))
                    (t
                     (let ((assigned (append (assigned-source-variables (third form))
@@ -431,13 +574,25 @@
      (multiple-value-bind (body fact) (specialize-body configuration (rest form) environment)
        (values (cons (first form) body) fact)))
     (block
-     (multiple-value-bind (body fact) (specialize-body configuration (cddr form) environment)
-       (values `(block ,(second form) ,@body)
-               (if (source-return-p (second form) (cddr form))
-                   (make-fact :owned-callable (fact-owned-callable fact)) fact))))
+     (let* ((bname (second form))
+            (cell (cons bname nil))
+            (*block-return-facts* (cons cell *block-return-facts*)))
+       (multiple-value-bind (body fact) (specialize-body configuration (cddr form) environment)
+         (let* ((returned (cdr cell))
+                (fallthrough-div (some (lambda (sub) (form-diverges-p sub environment))
+                                       (nth-value 1 (body-parts (cddr form)))))
+                (result
+                  (if (null returned)
+                      fact
+                      (let ((acc (if fallthrough-div (first returned) fact)))
+                        (dolist (rf (if fallthrough-div (rest returned) returned) acc)
+                          (setf acc (fact-union configuration acc rf)))))))
+           (values `(block ,bname ,@body) result)))))
     (return-from
      (multiple-value-bind (new fact) (specialize-form configuration (third form) environment)
        (audit-callable-transfer configuration fact 'return-from)
+       (let ((cell (assoc (second form) *block-return-facts* :test #'eq)))
+         (when cell (push fact (cdr cell))))
        (values `(return-from ,(second form) ,new) fact)))
     (catch
      (multiple-value-bind (tag tag-fact) (specialize-form configuration (second form) environment)

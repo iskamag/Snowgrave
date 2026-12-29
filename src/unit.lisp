@@ -164,6 +164,7 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
   (let ((*unit-macro-expanders* (build-macro-expanders build)))
     (prepare-records build)
     (scan-usage build)
+    (assign-record-bound-bits build)
     (emit-form build
                `(define-condition ,(closed-name build '%program-error)
                     (simple-condition program-error) ()))

@@ -19,6 +19,8 @@
     (configuration-shared-helper-tests)
     (configuration-flow-and-key-tests)
     (unit-macro-and-entry-key-tests)
+    (record-bound-and-downward-closure-tests)
+    (configuration-v21-refinement-tests)
     (configured-accessor-tests)
     (portable-source-tests)
     (declaim-and-destructuring-tests)
