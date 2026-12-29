@@ -1,17 +1,26 @@
 (in-package #:snowgrave)
 
+#+#.(cl:if (cl:find-symbol "NO-DEBUG" "SB-C") '(:and) '(:or))
 (defmethod normalize-host-declaration ((name (eql 'sb-c::no-debug)) declaration)
   (declare (ignore name declaration)) nil)
 
+#+#.(cl:if (cl:find-symbol "%VARIABLE-REBINDING" "SB-PCL") '(:and) '(:or))
 (defmethod normalize-host-declaration ((name (eql 'sb-pcl::%variable-rebinding)) declaration)
   (declare (ignore name declaration)) nil)
 
+#+#.(cl:if (cl:find-symbol "TRULY-DYNAMIC-EXTENT" "SB-INT") '(:and) '(:or))
+(defmethod normalize-host-declaration ((name (eql 'sb-int:truly-dynamic-extent)) declaration)
+  (declare (ignore name))
+  (cons 'dynamic-extent (rest declaration)))
+
+#+#.(cl:if (cl:find-symbol "UNALIGNED-DX-CONS" "SB-KERNEL") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-kernel:unaligned-dx-cons)) form)
   (declare (ignore operator))
   ;; LOOP's temporary collection head. Its surrounding DYNAMIC-EXTENT
   ;; declaration still expresses the lifetime of this ordinary cons.
   `(cons ,(second form) nil))
 
+#+#.(cl:if (cl:find-symbol "%RPLACD" "SB-KERNEL") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-kernel:%rplacd)) form)
   (declare (ignore operator))
   ;; SBCL expands LOOP append/collect/nconc into %RPLACD, which returns VAL.
@@ -20,6 +29,7 @@
        (rplacd ,cons ,val)
        ,val)))
 
+#+#.(cl:if (cl:find-symbol "%RPLACA" "SB-KERNEL") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-kernel:%rplaca)) form)
   (declare (ignore operator))
   (let ((cons (gensym "CONS")) (val (gensym "VAL")))
@@ -27,29 +37,90 @@
        (rplaca ,cons ,val)
        ,val)))
 
+#+#.(cl:if (cl:find-symbol "XSUBTRACT" "SB-IMPL") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-impl::xsubtract)) form)
   (declare (ignore operator))
   (let ((delta (gensym "DELTA")) (old (gensym "OLD")))
     `(let ((,delta ,(second form)) (,old ,(third form))) (- ,old ,delta))))
 
+#+#.(cl:if (cl:find-symbol "%REMF" "SB-IMPL") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'sb-impl::%remf)) form)
+  (declare (ignore operator))
+  (let ((ind (gensym "INDICATOR")) (plist (gensym "PLIST"))
+        (tail (gensym "TAIL")) (prev (gensym "PREV")))
+    `(let ((,ind ,(second form)) (,plist ,(third form)))
+       (cond ((null ,plist) (values nil nil))
+             ((eq (car ,plist) ,ind) (values (cddr ,plist) t))
+             (t (do ((,prev (cdr ,plist) (cddr ,prev))
+                     (,tail (cddr ,plist) (cddr ,tail)))
+                    ((null ,tail) (values ,plist nil))
+                  (when (eq (car ,tail) ,ind)
+                    (rplacd ,prev (cddr ,tail))
+                    (return (values ,plist t)))))))))
+
+#+#.(cl:if (cl:find-symbol "THE*" "SB-KERNEL") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-kernel:the*)) form)
   (declare (ignore operator))
   `(the ,(first (second form)) ,(third form)))
 
+#+#.(cl:if (cl:find-symbol "TRULY-THE" "SB-EXT") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-ext:truly-the)) form)
   (declare (ignore operator))
   `(the ,(second form) ,(third form)))
 
+#+#.(cl:if (cl:find-symbol "%PUTHASH" "SB-KERNEL") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-kernel:%puthash)) form)
   (declare (ignore operator))
   (let ((key (gensym "KEY")) (table (gensym "TABLE")) (value (gensym "VALUE")))
     `(let ((,key ,(second form)) (,table ,(third form)) (,value ,(fourth form)))
        (setf (gethash ,key ,table) ,value))))
 
+#+#.(cl:if (cl:find-symbol "%SET-FILL-POINTER" "SB-KERNEL") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:%set-fill-pointer)) form)
+  (declare (ignore operator))
+  (let ((vector (gensym "VECTOR")) (value (gensym "VALUE")))
+    `(let ((,vector ,(second form)) (,value ,(third form)))
+       (setf (fill-pointer ,vector) ,value))))
+
+#+#.(cl:if (cl:find-symbol "%SETELT" "SB-KERNEL") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:%setelt)) form)
+  (declare (ignore operator))
+  (let ((seq (gensym "SEQ")) (index (gensym "INDEX")) (value (gensym "VALUE")))
+    `(let ((,seq ,(second form)) (,index ,(third form)) (,value ,(fourth form)))
+       (setf (elt ,seq ,index) ,value))))
+
+#+#.(cl:if (cl:find-symbol "%CHARSET" "SB-KERNEL") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:%charset)) form)
+  (declare (ignore operator))
+  (let ((str (gensym "STRING")) (index (gensym "INDEX")) (value (gensym "VALUE")))
+    `(let ((,str ,(second form)) (,index ,(third form)) (,value ,(fourth form)))
+       (setf (char ,str ,index) ,value))))
+
+#+#.(cl:if (cl:find-symbol "%SCHARSET" "SB-KERNEL") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:%scharset)) form)
+  (declare (ignore operator))
+  (let ((str (gensym "STRING")) (index (gensym "INDEX")) (value (gensym "VALUE")))
+    `(let ((,str ,(second form)) (,index ,(third form)) (,value ,(fourth form)))
+       (setf (schar ,str ,index) ,value))))
+
+#+#.(cl:if (cl:find-symbol "%SET-ROW-MAJOR-AREF" "SB-KERNEL") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:%set-row-major-aref)) form)
+  (declare (ignore operator))
+  (let ((arr (gensym "ARRAY")) (index (gensym "INDEX")) (value (gensym "VALUE")))
+    `(let ((,arr ,(second form)) (,index ,(third form)) (,value ,(fourth form)))
+       (setf (row-major-aref ,arr ,index) ,value))))
+
+#+#.(cl:if (cl:find-symbol "ECASE-FAILURE" "SB-KERNEL") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-kernel:ecase-failure)) form)
   (declare (ignore operator))
   `(error 'type-error :datum ,(second form) :expected-type (cons 'member ,(third form))))
 
+#+#.(cl:if (cl:find-symbol "ETYPECASE-FAILURE" "SB-KERNEL") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'sb-kernel:etypecase-failure)) form)
+  (declare (ignore operator))
+  `(error 'type-error :datum ,(second form) :expected-type (cons 'or ,(third form))))
+
+#+#.(cl:if (cl:find-symbol "CHECK-DS-LIST" "SB-C") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-c::check-ds-list)) form)
   (declare (ignore operator))
   (let ((input (gensym "INPUT")) (tail (gensym "TAIL")) (count (gensym "COUNT")))
@@ -60,6 +131,7 @@
            (error 'program-error))
          ,input))))
 
+#+#.(cl:if (cl:find-symbol "CHECK-DS-LIST/&REST" "SB-C") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-c::check-ds-list/&rest)) form)
   (declare (ignore operator))
   (let ((input (gensym "INPUT")) (tail (gensym "TAIL")) (count (gensym "COUNT"))
@@ -79,6 +151,9 @@
              (sbcl-tree-contains-p (cdr tree) targets)))
         (t (member tree targets :test #'eq))))
 
+#+#.(cl:if (cl:and (cl:find-symbol "MAKE-UNBOUND-MARKER" "SB-KERNEL")
+                   (cl:find-symbol "UNBOUND-MARKER-P" "SB-INT"))
+           '(:and) '(:or))
 (defun sbcl-replace-unbound-markers (form marker)
   (cond ((atom form) form)
         ((eq (first form) 'quote) form)
@@ -88,6 +163,10 @@
         (t (cons (sbcl-replace-unbound-markers (car form) marker)
                  (sbcl-replace-unbound-markers (cdr form) marker)))))
 
+#+#.(cl:if (cl:and (cl:find-symbol "BINDING*" "SB-INT")
+                   (cl:find-symbol "MAKE-UNBOUND-MARKER" "SB-KERNEL")
+                   (cl:find-symbol "UNBOUND-MARKER-P" "SB-INT"))
+           '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-int:binding*)) form)
   (declare (ignore operator))
   (if (sbcl-tree-contains-p form '(sb-kernel:make-unbound-marker sb-int:unbound-marker-p))
@@ -97,6 +176,7 @@
            ,(sbcl-replace-unbound-markers (macroexpand-1 form) marker)))
       form))
 
+#+#.(cl:if (cl:find-symbol "CHECK-DS-LIST/&KEY" "SB-C") '(:and) '(:or))
 (defmethod normalize-host-operation ((operator (eql 'sb-c::check-ds-list/&key)) form)
   (declare (ignore operator))
   (let ((input (gensym "INPUT")) (tail (gensym "TAIL")) (count (gensym "COUNT"))
@@ -125,3 +205,38 @@
                                 (find (car ,scan) ,keys :test #'eq))
                        do (error 'program-error)))))
          ,input))))
+
+#+#.(cl:if (cl:find-package "SB-LOOP") '(:and) '(:or))
+(defmethod normalize-host-operation ((operator (eql 'tagbody)) form)
+  (declare (ignore operator))
+  ;; Replace host-private SB-LOOP tags inside expanded LOOP tagbodies with
+  ;; portable gensyms so emitted standalone source never references SB-LOOP.
+  (let* ((sb-loop (find-package "SB-LOOP"))
+         (tags (loop for item in (rest form)
+                     when (and (symbolp item) (eq (symbol-package item) sb-loop))
+                       collect (cons item (gensym (symbol-name item))))))
+    (if (null tags)
+        form
+        (labels ((rename (node shadowed)
+                   (cond ((atom node) node)
+                         ((eq (first node) 'quote) node)
+                         ((eq (first node) 'tagbody)
+                          (let ((inner-tags (loop for item in (rest node)
+                                                  when (symbolp item) collect item)))
+                            (cons 'tagbody
+                                  (mapcar (lambda (item)
+                                            (if (atom item) item
+                                                (rename item (append inner-tags shadowed))))
+                                          (rest node)))))
+                         ((and (eq (first node) 'go) (symbolp (second node))
+                               (not (member (second node) shadowed :test #'eq)))
+                          (let ((mapped (assoc (second node) tags :test #'eq)))
+                            (if mapped `(go ,(cdr mapped)) node)))
+                         (t (cons (rename (car node) shadowed)
+                                  (rename (cdr node) shadowed))))))
+          (cons 'tagbody
+                (mapcar (lambda (item)
+                          (if (atom item)
+                              (or (cdr (assoc item tags :test #'eq)) item)
+                              (rename item nil)))
+                        (rest form)))))))

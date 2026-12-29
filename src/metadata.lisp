@@ -132,16 +132,20 @@
                       (when errorp (error "No admitted closed class named ~S." name)))))
     (emit-form build
                `(defun ,(metadata-function-name build 'class-of :closed) (,object)
-                  (case (type-of ,object)
-                    ((,class-type) (,lookup 'standard-class))
-                    ((,slot-type) (,lookup 'closer-mop:standard-effective-slot-definition))
-                    ,@(loop for description in (build-layouts build)
-                            collect `((,(class-description-type description))
-                                      (,lookup ',(class-description-name description))))
-                    (otherwise
-                     (error 'type-error :datum ,object
-                            :expected-type '(or ,class-type ,slot-type
-                                                ,@(mapcar #'class-description-type (build-layouts build))))))))
+                  (if (typep ,object 'structure-object)
+                      (case (type-of ,object)
+                        ((,class-type) (,lookup 'standard-class))
+                        ((,slot-type) (,lookup 'closer-mop:standard-effective-slot-definition))
+                        ,@(loop for description in (build-layouts build)
+                                collect `((,(class-description-type description))
+                                          (,lookup ',(class-description-name description))))
+                        (otherwise
+                         (error 'type-error :datum ,object
+                                :expected-type '(or ,class-type ,slot-type
+                                                    ,@(mapcar #'class-description-type (build-layouts build))))))
+                      (error 'type-error :datum ,object
+                             :expected-type '(or ,class-type ,slot-type
+                                                 ,@(mapcar #'class-description-type (build-layouts build)))))))
     (emit-form build
                `(defun ,(metadata-function-name build 'class-name :closed) (,object)
                   (,class-name ,object)))

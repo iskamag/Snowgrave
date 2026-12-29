@@ -25,7 +25,7 @@
     (if changed (cons (first form) arguments) form)))
 
 (defun rewrite-variable-name (build name phase)
-  (if (member name (build-globals build)) (mapped-name build name phase) name))
+  (if (source-global-p build name) (mapped-name build name phase) name))
 
 (defun rewrite-lambda-bindings (build lambda-list phase)
   (let ((mode :required))
@@ -99,7 +99,9 @@
              (cons 'or (loop for description in (build-layouts build)
                             when (member type (class-description-cpl description))
                               collect (class-description-type description)))))
-        ((or (source-condition-p build type) (source-type-p build type))
+        ((or (source-struct-p build type)
+             (source-condition-p build type)
+             (source-type-p build type))
          (mapped-name build type phase))
         ((consp type)
          (let ((head (first type)))
@@ -173,6 +175,7 @@
      (cons 'locally (rewrite-body-declarations build (rest node) phase)))))
 
 (defun rewrite-form (build form phase &key environment)
+  (let ((*source-struct-accessors* (build-struct-accessor-set build)))
   (labels
       ((call (name arguments lexical)
          (cons name (mapcar (lambda (part) (walk part lexical)) arguments)))
@@ -191,9 +194,9 @@
               ((and (eq context :set) (symbolp node)) (rewrite-variable-name build node phase))
               ((not (eq context :eval)) node)
               ((symbolp node)
-               (if (and (member node (build-globals build))
+               (if (and (source-global-p build node)
                         (not (source-lexical-variable-p node lexical)))
-                   (if (member node (build-constants build))
+                   (if (source-constant-p build node)
                        ;; Generated methods/constructors can be compiled
                        ;; before the source constant is initialized. An
                        ;; explicit cell read preserves initialization order
@@ -297,22 +300,33 @@
 
               ((and (eq (first node) 'setf)
                     (loop for (place value) on (rest node) by #'cddr
-                          thereis (and (consp place) (eq (first place) 'slot-value))))
-               ;; Handle the standard place before a host SETF expander can
-               ;; turn it into a private CLOS primitive. Evaluate its operands
-               ;; exactly once, in the standard place-then-value order.
+                          thereis (and (consp place)
+                                       (or (eq (first place) 'slot-value)
+                                           (and (source-struct-accessor-p build (first place))
+                                                (not (source-local-function-p (first place) lexical)))))))
+               ;; Handle SLOT-VALUE and owned DEFSTRUCT accessors before a host
+               ;; SETF expander can turn them into private CLOS/struct primitives.
                (values
-                (walk `(progn
-                         ,@(loop for (place value) on (rest node) by #'cddr
-                                 collect
-                                 (if (and (consp place) (eq (first place) 'slot-value))
-                                     (let* ((object (gensym "OBJECT")) (slot (gensym "SLOT"))
-                                            (new (gensym "VALUE"))
-                                            (reader (record-operation-form build place phase)))
-                                       `(let* ((,object ,(second place)) (,slot ,(third place)) (,new ,value))
-                                          (funcall #'(setf ,(first reader)) ,new ,object
-                                                   ,@(when (cddr reader) (list slot)))))
-                                     `(setf ,place ,value)))) lexical) t))
+                `(progn
+                   ,@(loop for (place value) on (rest node) by #'cddr
+                           collect
+                           (cond
+                             ((and (consp place) (eq (first place) 'slot-value))
+                              (let* ((object (gensym "OBJECT")) (slot (gensym "SLOT"))
+                                     (new (gensym "VALUE"))
+                                     (reader (record-operation-form build place phase)))
+                                (walk `(let* ((,object ,(second place)) (,slot ,(third place)) (,new ,value))
+                                         (funcall #'(setf ,(first reader)) ,new ,object
+                                                  ,@(when (cddr reader) (list slot))))
+                                      lexical)))
+                             ((and (consp place)
+                                   (source-struct-accessor-p build (first place))
+                                   (not (source-local-function-p (first place) lexical)))
+                              `(setf (,(mapped-function-name build (first place) phase)
+                                      ,@(mapcar (lambda (part) (walk part lexical)) (rest place)))
+                                     ,(walk value lexical)))
+                             (t (walk `(setf ,place ,value) lexical)))))
+                t))
               ((member (first node) '(make-instance slot-value slot-boundp slot-makunbound typep))
                (when (and (eq (first node) 'typep) (quoted (third node)))
                  (check-source-type (second (third node)) phase))
@@ -336,7 +350,7 @@
                  (if (eq name (first node)) node
                      (values (call name (rest node) lexical) t))))
               (t node))))))
-    (walk form environment)))
+    (walk form environment))))
 
 (defun ordinary-method-lambda-list (lambda-list)
   (let ((requiredp t))

@@ -5,8 +5,17 @@
 ;;; the portable CL-ENVIRONMENTS interface; no inferred compiler IR is used.
 (defvar *source-local-functions* nil)
 (defvar *unit-macro-expanders* nil)
+(defvar *source-struct-accessors* nil)
 
-(defparameter *standard-native-places* '(aref svref sbit bit gethash))
+(defparameter *standard-native-places*
+  '(aref svref sbit bit gethash elt char schar row-major-aref fill-pointer
+    car cdr first second third fourth fifth sixth seventh eighth ninth tenth rest))
+
+(defun source-struct-accessor-place-p (name env)
+  (declare (ignore env))
+  (and *source-struct-accessors* (symbolp name)
+       (gethash name *source-struct-accessors*)
+       (not (member name *source-local-functions* :test #'equal))))
 
 (defun restore-native-place (form)
   ;; SETF expansions may use setter functions that other hosts do not define.
@@ -14,7 +23,9 @@
   (if (and (consp form) (eq (first form) 'funcall)
            (consp (second form)) (eq (caadr form) 'function)
            (consp (cadadr form)) (eq (first (cadadr form)) 'setf)
-           (member (second (cadadr form)) *standard-native-places*))
+           (or (member (second (cadadr form)) *standard-native-places*)
+               (and *source-struct-accessors*
+                    (gethash (second (cadadr form)) *source-struct-accessors*))))
       (let ((arguments (loop repeat (length (cddr form)) collect (gensym "STORE"))))
         `(let ,(mapcar #'list arguments (cddr form))
            (setf (,(second (cadadr form)) ,@(rest arguments)) ,(first arguments))))
@@ -66,6 +77,39 @@
                                             (fifth form) slot)) ,value))))
         (t form)))
 
+(defun expand-portable-case (operator keyform clauses)
+  "Expand CASE/ECASE portably into LET/IF/EQL without host-private hash helpers."
+  (let ((ecasep (eq operator 'ecase))
+        (key (gensym "CASE-KEY"))
+        (all-keys nil))
+    (labels ((key-test (keys)
+               (cond ((null keys) nil)
+                     ((consp keys)
+                      (dolist (k keys) (push k all-keys))
+                      (reduce (lambda (k rest)
+                                (if rest `(if (eql ,key ',k) t ,rest) `(eql ,key ',k)))
+                              keys :from-end t :initial-value nil))
+                     (t
+                      (push keys all-keys)
+                      `(eql ,key ',keys))))
+             (build (remaining)
+               (if (null remaining)
+                   (if ecasep
+                       `(error 'type-error :datum ,key
+                                           :expected-type '(member ,@(nreverse all-keys)))
+                       nil)
+                   (let* ((clause (first remaining))
+                          (keys (first clause))
+                          (forms (rest clause))
+                          (then-form (if (rest forms) `(progn ,@forms) (first forms))))
+                     (if (and (not ecasep) (null (rest remaining))
+                              (member keys '(t otherwise)))
+                         then-form
+                         (let ((test (key-test keys))
+                               (else-form (build (rest remaining))))
+                           (if test `(if ,test ,then-form ,else-form) else-form)))))))
+      `(let ((,key ,keyform)) ,(build clauses)))))
+
 (defun walk-standard-control (form environment function)
   ;; These standard forms carry condition/restart bindings. Preserve their
   ;; portable syntax instead of expanding the host's condition machinery.
@@ -74,6 +118,8 @@
            (binding-body (lambda-list forms)
              (rest (walk (list* 'lambda lambda-list forms)))))
     (case (first form)
+      ((case ecase)
+       (values (walk (expand-portable-case (first form) (second form) (cddr form))) t))
       (multiple-value-bind
        ;; Keep the standard binding form visible to the target compiler.
        ;; Some hosts expand it into a heap-allocated closure under MVCALL.
@@ -194,15 +240,19 @@
                        (loop for (place nil) on (rest replacement) by #'cddr
                              for expanded = (expand-symbol-macro-place place env)
                              thereis (and (consp expanded)
-                                          (member (first expanded) '(slot-value aref svref sbit bit gethash)))))
-                  ;; Keep this standard place visible to the closing pass.
-                  ;; Native SETF expansions often hide it in a CLOS primitive.
+                                          (or (eq (first expanded) 'slot-value)
+                                              (member (first expanded) *standard-native-places*)
+                                              (source-struct-accessor-place-p (first expanded) env)))))
+                  ;; Keep standard places and owned DEFSTRUCT accessors visible to
+                  ;; the closing pass instead of invoking host-private SETF expanders.
                   (values `(progn
                              ,@(loop for (place value) on (rest replacement) by #'cddr
                                      for expanded = (expand-symbol-macro-place place env)
                                      collect
                                      (if (and (consp expanded)
-                                              (member (first expanded) '(slot-value aref svref sbit bit gethash)))
+                                              (or (eq (first expanded) 'slot-value)
+                                                  (member (first expanded) *standard-native-places*)
+                                                  (source-struct-accessor-place-p (first expanded) env)))
                                          `(setf (,(first expanded)
                                                  ,@(mapcar (lambda (part) (walk-source-form part env function))
                                                            (rest expanded)))

@@ -14,7 +14,8 @@
     (labels ((recordp (value)
                `(or ,@(loop for description in (build-layouts build)
                             collect `(,(class-description-predicate description) ,value))
-                    ,(closed-metadata-object-test build value))))
+                    ,@(when (usage-needs-metadata-p (build-usage build))
+                        (list (closed-metadata-object-test build value))))))
       (emit-form
        build
        `(defun ,name (,left ,right)

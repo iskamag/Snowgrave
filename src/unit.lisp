@@ -13,9 +13,13 @@
 (defun unit-source (unit) (copy-source-graph (closed-unit-source unit)))
 
 (defun unit-report (unit)
-  (list :mechanism :mop-two-pass :profile :source-core
-        :target-accepted nil :configuration-capture nil
-        :classes (length (getf (closed-unit-metadata unit) :classes))))
+  (let ((plan (closed-unit-plan unit)))
+    (list :mechanism :mop-two-pass :profile :source-core
+          :target-accepted nil :configuration-capture nil
+          :classes (length (getf (closed-unit-metadata unit) :classes))
+          :structs (length (unit-plan-struct-types plan))
+          :generics (length (unit-plan-generics plan))
+          :slots (length (unit-plan-slots plan)))))
 
 (defun unit-function (unit name)
   (or (cdr (assoc name (closed-unit-bindings unit) :test #'equal))
@@ -56,9 +60,13 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
     function))
 
 (defun compile-definition (form)
-  (if (and (consp form) (eq (first form) 'declaim))
-      (dolist (spec (rest form)) (proclaim spec))
-      (funcall (compile-function nil (list 'lambda nil form)))))
+  (cond ((and (consp form) (eq (first form) 'declaim))
+         (dolist (spec (rest form)) (proclaim spec)))
+        ((and (consp form) (eq (first form) 'defstruct))
+         ;; Evaluate top-level DEFSTRUCT directly to avoid SBCL 2.1.11 raw-slot
+         ;; compilation bugs inside anonymous wrapper lambdas.
+         (eval form))
+        (t (funcall (compile-function nil (list 'lambda nil form))))))
 
 (defun make-unit-plan-from-build (build)
   ;; These are plain source descriptions, never open MOP objects. Keep enough
@@ -88,6 +96,20 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
                                          append (list (class-description-constructor layout)
                                                       (class-description-allocator layout)))))
    :layouts (build-layouts build)
+   :struct-accessors (mapcar (lambda (acc) (mapped-function-name build acc :closed))
+                             (build-struct-accessors build))
+   :struct-accessor-table (let ((table (make-hash-table :test #'eq)))
+                            (dolist (acc (build-struct-accessors build) table)
+                              (setf (gethash (mapped-function-name build acc :closed) table) t)))
+   :struct-predicates (loop for name in (build-structs build)
+                            for desc = (gethash name (build-struct-table build))
+                            when (and desc (struct-description-predicate desc)
+                                      (null (struct-description-type desc)))
+                              collect (cons (closed-name build (struct-description-predicate desc))
+                                            (closed-name build name)))
+   :struct-types (loop for name in (build-structs build)
+                       when (source-struct-class-p build name)
+                         collect (closed-name build name))
    :direct-methods (nreverse (build-direct-methods build))
    :direct-call-op (closed-name build '%direct-call)
    :record-typep-op (when (and (usage-flag-p (build-usage build) 'typep)
@@ -129,7 +151,8 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
     (validate-declaim-targets build)))
 
 (defun compile-open-cohort (build)
-  (let ((*unit-macro-expanders* (build-macro-expanders build)))
+  (let ((*unit-macro-expanders* (build-macro-expanders build))
+        (*package* (build-open-package build)))
     (prepare-open-generics build)
     (let* ((forms (mapcar (lambda (form) (open-definition build form)) (build-forms build)))
            (literals (literal-definition build :open)))
@@ -144,13 +167,20 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
     (emit-form build
                `(define-condition ,(closed-name build '%program-error)
                     (simple-condition program-error) ()))
-    ;; Emit owned DEFTYPE definitions before records (so DEFSTRUCT slot types can
-    ;; reference them), and owned DEFINE-CONDITION definitions after records (so
-    ;; condition slot types can reference closed DEFSTRUCT record classes).
+    ;; Emit owned DEFTYPE definitions before records/structs (so DEFSTRUCT slot
+    ;; types can reference them), then owned DEFSTRUCTs and closed-class DEFSTRUCTs
+    ;; in exact relative source order, followed by record helpers and conditions.
     (dolist (form (build-forms build))
       (when (eq (first form) 'deftype)
         (emit-form build (rewrite-type-definition build form :closed))))
-    (emit-records build)
+    (dolist (form (build-forms build))
+      (case (first form)
+        (defstruct
+         (emit-form build (rewrite-struct-definition build form :closed)))
+        (defclass
+         (let ((description (find-record-class build (second form))))
+           (when description (emit-record-struct build description))))))
+    (emit-records build :emit-structs nil)
     (dolist (form (build-forms build))
       (when (eq (first form) 'define-condition)
         (emit-form build (rewrite-condition-definition build form :closed))))
@@ -183,7 +213,8 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
                                                      (symbol-name symbol))))))
 
 (defun compile-closed-unit (build)
-  (let ((forms (generate-closed-source build)))
+  (let ((forms (generate-closed-source build))
+        (*package* (build-output-package build)))
     (check-residual-source build forms)
     (dolist (form forms) (compile-definition form))
     (%make-unit (make-unit-metadata build) forms

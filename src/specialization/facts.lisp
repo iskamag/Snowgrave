@@ -215,8 +215,11 @@
                    "Owned function value escapes through ~S." destination))))
 
 (defun canonical-source (form)
-  (walk-source-form form nil (lambda (node context environment)
-                               (declare (ignore context environment)) node)))
+  (let ((*source-struct-accessors*
+          (when *configuration*
+            (unit-plan-struct-accessor-table (configuration-plan *configuration*)))))
+    (walk-source-form form nil (lambda (node context environment)
+                                 (declare (ignore context environment)) node))))
 
 (defun authored-load-time-value-p (form)
   (and (consp form) (not (eq (first form) 'quote))

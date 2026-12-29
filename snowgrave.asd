@@ -12,6 +12,7 @@
                (:file "src/hosts/ccl" :if-feature :ccl)
                (:file "src/walker")
                (:file "src/literals")
+               (:file "src/structs")
                (:file "src/source")
                (:file "src/admission")
                (:file "src/rewrite")
@@ -39,11 +40,23 @@
 
 (asdf:defsystem "snowgrave/sbcl" :depends-on ("snowgrave"))
 
+(asdf:defsystem "snowgrave/mezzano-access"
+  :description "Independent cold Mezzano lowering for caller-admitted native access"
+  :license "MIT"
+  :serial t
+  :components ((:module "src/mezzano-access"
+                :serial t
+                :components ((:file "scope")
+                             (:file "entries")
+                             (:file "records")
+                             (:file "arrays")
+                             (:file "arithmetic")))))
+
 (asdf:defsystem "snowgrave/host-tools"
   :components ((:file "support/host")))
 
 (asdf:defsystem "snowgrave/tests"
-  :depends-on ("snowgrave" "snowgrave/host-tools")
+  :depends-on ("snowgrave" "snowgrave/host-tools" "snowgrave/mezzano-access")
   :serial t
   :components ((:file "tests/framework")
                (:file "tests/host")
@@ -52,6 +65,7 @@
                (:file "tests/records")
                (:file "tests/typed-storage")
                (:file "tests/source")
+               (:file "tests/macros-structs")
                (:file "tests/artifacts")
                (:file "tests/rejections")
                (:file "tests/overhead")

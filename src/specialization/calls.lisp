@@ -112,15 +112,61 @@
           (push item (configuration-emitted configuration))
           (values (cons target arguments) fact))))))
 
-(defun configured-axis-indices (axis type)
+(defun configured-axis-indices (axis type &optional exact-struct-type)
+  ;; Fast path for exact closed records and leaf structs: avoid O(N^2) negated
+  ;; SUBTYPEP unions across large class/struct hierarchies.
+  (flet ((exact-cut-index (sym)
+           (when (symbolp sym)
+             (position-if (lambda (cut)
+                            (and (member (dispatch-domain-kind cut) '(:record :struct))
+                                 (eq (dispatch-domain-type cut) sym)))
+                          axis)))
+         (leaf-cut-index (sym)
+           (when (symbolp sym)
+             (position-if (lambda (cut)
+                            (and (or (eq (dispatch-domain-kind cut) :record)
+                                     (and (eq (dispatch-domain-kind cut) :struct)
+                                          (null (dispatch-domain-excluded cut))))
+                                 (eq (dispatch-domain-type cut) sym)))
+                          axis))))
+    (when exact-struct-type
+      (let ((exact (exact-cut-index exact-struct-type)))
+        (when exact
+          (return-from configured-axis-indices (list exact))))
+      ;; An exact structure-object not named on this axis cannot match any
+      ;; built-in :NATIVE cut; it goes straight to :ANY or :OTHER.
+      (let ((fallback (position-if (lambda (cut)
+                                     (member (dispatch-domain-kind cut) '(:any :other)))
+                                   axis)))
+        (when fallback
+          (return-from configured-axis-indices (list fallback)))))
+    (let ((exact (leaf-cut-index type)))
+      (when exact
+        (return-from configured-axis-indices (list exact))))
+    (when (and (consp type) (eq (first type) 'or) (rest type))
+      (let ((positions (mapcar #'leaf-cut-index (rest type))))
+        (when (every #'integerp positions)
+          (return-from configured-axis-indices
+            (sort (remove-duplicates positions) #'<))))))
   (let ((excluded nil) (result nil))
     (loop for cut in axis for index from 0
           for kind = (dispatch-domain-kind cut)
           for expected = (dispatch-domain-type cut)
-          for domain = (if (member kind '(:any :other)) `(not (or ,@excluded))
-                           `(and ,expected (not (or ,@excluded))))
-          do (unless (subtypep `(and ,type ,domain) nil) (push index result))
-             (unless (member kind '(:any :other)) (push expected excluded)))
+          do (cond
+               ((eq kind :record)
+                (unless (subtypep `(and ,type ,expected) nil) (push index result))
+                (push expected excluded))
+               ((eq kind :struct)
+                (let ((domain (if (dispatch-domain-excluded cut)
+                                  `(and ,expected (not (or ,@(dispatch-domain-excluded cut))))
+                                  expected)))
+                  (unless (subtypep `(and ,type ,domain) nil) (push index result))
+                  (push expected excluded)))
+               (t
+                (let ((domain (if (member kind '(:any :other)) `(not (or ,@excluded))
+                                  `(and ,expected (not (or ,@excluded))))))
+                  (unless (subtypep `(and ,type ,domain) nil) (push index result))
+                  (unless (member kind '(:any :other)) (push expected excluded))))))
     (nreverse result)))
 
 (defun specialize-generic-call (configuration plan arguments facts environment)
@@ -131,8 +177,10 @@
        (when (< supplied 0)
          (unsupported :configuration-arity "Too few arguments for configured generic ~S." (generic-plan-source plan)))
        (loop for axis in (generic-plan-axes plan) for fact in facts
+             for exact = (when (and (fact-known fact) (typep (fact-value fact) 'structure-object))
+                           (type-of (fact-value fact)))
              do (setf indices (loop for prefix in indices append
-                               (loop for coordinate in (configured-axis-indices axis (fact-type fact))
+                               (loop for coordinate in (configured-axis-indices axis (fact-type fact) exact)
                                      collect (+ (* prefix (length axis)) coordinate)))))
        (let* ((clauses (remove-duplicates
                         (mapcar (lambda (index)
@@ -161,8 +209,10 @@
        (unless (<= 0 supplied (generic-plan-optional plan))
          (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix." (generic-plan-source plan)))
        (loop for axis in (generic-plan-axes plan) for fact in facts
+             for exact = (when (and (fact-known fact) (typep (fact-value fact) 'structure-object))
+                           (type-of (fact-value fact)))
              do (setf indices (loop for prefix in indices append
-                               (loop for coordinate in (configured-axis-indices axis (fact-type fact))
+                               (loop for coordinate in (configured-axis-indices axis (fact-type fact) exact)
                                      collect (+ (* prefix (length axis)) coordinate)))))
        (let* ((clauses (remove-duplicates
                         (mapcar (lambda (index)
@@ -285,12 +335,28 @@
 
 (defun specialize-native-call (configuration name arguments facts)
   (audit-native-callbacks configuration name arguments facts)
-  (let* ((unary (and (symbolp name) (= (length facts) 1)))
+  (let* ((plan (configuration-plan configuration))
+         (unary (and (symbolp name) (= (length facts) 1)))
          (layout (when unary
-                   (find name (unit-plan-layouts (configuration-plan configuration))
+                   (find name (unit-plan-layouts plan)
                          :key #'class-description-predicate :test #'eq)))
-         (cl-pred (when (and unary (not layout))
+         (struct-pred (when (and unary (not layout))
+                        (assoc name (unit-plan-struct-predicates plan) :test #'eq)))
+         (rec-type (cond (layout (class-description-type layout))
+                         (struct-pred (cdr struct-pred))))
+         (cl-pred (when (and unary (not rec-type))
                     (cdr (assoc name *cl-type-predicates* :test #'eq)))))
+    (when rec-type
+      (let ((arg-type (fact-type (first facts))))
+        (unless (eq arg-type t)
+          (cond ((multiple-value-bind (sub certain) (ignore-errors (subtypep arg-type rec-type))
+                   (and certain sub))
+                 (return-from specialize-native-call
+                   (values `(progn ,@arguments t) (literal-fact t))))
+                ((multiple-value-bind (disjoint certain) (ignore-errors (subtypep `(and ,arg-type ,rec-type) nil))
+                   (and certain disjoint))
+                 (return-from specialize-native-call
+                   (values `(progn ,@arguments nil) (literal-fact nil))))))))
     (when cl-pred
       (let ((arg-type (fact-type (first facts))))
         (cond ((and (not (subtypep arg-type nil)) (subtypep arg-type cl-pred))
@@ -325,15 +391,7 @@
                       (make-fact :type result-type)))))))
     (values (if (consp name) `(funcall #',name ,@arguments) (cons name arguments))
             (cond ((eq name 'identity) (or (first facts) (make-fact)))
-                  (layout
-                   (let ((arg-type (fact-type (first facts)))
-                         (layout-type (class-description-type layout)))
-                     (cond ((and (not (subtypep arg-type nil)) (subtypep arg-type layout-type))
-                            (literal-fact t))
-                           ((and (not (subtypep arg-type nil))
-                                 (subtypep `(and ,arg-type ,layout-type) nil))
-                            (literal-fact nil))
-                           (t (make-fact :type 'boolean)))))
+                  (rec-type (make-fact :type 'boolean))
                   (cl-pred (make-fact :type 'boolean))
                   ((and (member name '(eq eql not null)) (every #'fact-known facts))
                    (literal-fact (apply (fdefinition name) (mapcar #'fact-value facts))))

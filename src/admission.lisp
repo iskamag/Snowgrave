@@ -97,7 +97,9 @@
                    :indirect-open-operation)
                   ((member name *unsupported-operations*)
                    (if referencep :indirect-open-operation :open-operation))
-                  ((and (build-classes build) (member name *representation-observers*))
+                  ((and (build-classes build)
+                        (member name *representation-observers*)
+                        (not (member name (getf (build-declaration build) :external-operations) :test #'equal)))
                    (if referencep :indirect-open-operation :representation-observation)))))
       (when feature
         (unsupported feature "Operation ~S has no closed ~A realization."
@@ -105,7 +107,7 @@
 
 (defun resolve-ordinary-function (build name phase environment)
   (cond ((source-local-function-p name environment) name)
-        ((source-function-p build name) (mapped-name build name phase))
+        ((source-function-p build name) (mapped-function-name build name phase))
         ((allowed-function-p build name phase) name)
         (t (error 'unclosed-call :feature :external-call
                   :detail (format nil "Function ~S is neither source-owned nor declared external." name)))))

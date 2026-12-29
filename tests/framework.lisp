@@ -52,7 +52,8 @@
          (package (make-package (format nil "SNOWGRAVE.CORE.FIXTURE.~D" number) :use '("COMMON-LISP")))
          (forms (progn (shadow shadows package) (fixture-read package source)))
          (classes (loop for form in forms when (eq (first form) 'defclass) collect (second form))))
-    (mapc #'eval forms)
+    (let ((*package* package))
+      (mapc #'eval forms))
     (values
      (snowgrave:close-source-unit
       (list :forms forms) :unit-name (list :core tag number)

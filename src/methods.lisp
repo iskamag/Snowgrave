@@ -47,8 +47,16 @@
                 '(&allow-other-keys) (when aux (nthcdr aux lambda-list))))
       lambda-list))
 
+(defun source-struct-for-metaobject (build class)
+  (find-if (lambda (name)
+             (and (source-struct-class-p build name)
+                  (eq class (find-class (open-name build name) nil))))
+           (build-structs build)))
+
 (defun source-specializer-class (build name)
-  (find-class (if (source-class-p build name) (open-name build name) name)))
+  (find-class (if (or (source-class-p build name)
+                      (source-struct-class-p build name))
+                  (open-name build name) name)))
 
 (defun owned-method-source (build generic method)
   (find-if
@@ -110,7 +118,9 @@
         (unsupported :eql-specializer "EQL-specialized ~S needs an identity partition." generic))
       (unless (or (eq specializer (find-class t))
                   (source-class-for-metaobject build specializer)
-                  (and (typep specializer 'built-in-class)
+                  (source-struct-for-metaobject build specializer)
+                  (and (or (typep specializer 'built-in-class)
+                           #+sbcl (typep specializer 'sb-pcl::system-class))
                        (member (cl:class-name specializer)
                                (getf (build-declaration build) :universe))))
         (unsupported :specializer "~S has an undeclared or unsupported native specializer ~S."
@@ -134,6 +144,7 @@
 (defun method-argument-types (build method)
   (loop for specializer in (closer-mop:method-specializers method)
         for source = (or (source-class-for-metaobject build specializer)
+                         (source-struct-for-metaobject build specializer)
                          (cl:class-name specializer))
         collect (rewrite-type build source :closed)))
 

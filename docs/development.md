@@ -47,7 +47,7 @@ ordinary entry calls, and configured binding.
 | Files | Responsibility |
 | --- | --- |
 | `package.lisp`, `build.lisp`, `plans.lisp` | Public symbols, conditions, disposable build state, and explicit retained compiler contracts |
-| `source.lisp`, `literals.lisp` | Definition indexing, open source, literal identity and cycles |
+| `source.lisp`, `structs.lisp`, `literals.lisp` | Definition indexing, owned `defstruct` lowering, open source, literal identity and cycles |
 | `walker.lisp`, `normalize.lisp`, `hosts/` | Lexical traversal and portable macro-expansion snapshots |
 | `admission.lisp`, `rewrite.lisp`, `functions.lisp` | Admission and name resolution, source rebuilding, entry domains, and ordinary definitions |
 | `records.lisp`, `metadata.lisp`, `observation.lisp`, `usage.lisp` | Physical records, logical metadata, admitted comparisons, and the reachability scan that prunes them |
@@ -55,6 +55,7 @@ ordinary entry calls, and configured binding.
 | `artifact.lisp` | Residual source audit and independent source/metadata serialization |
 | `configuration.lisp`, `configuration-entry.lisp` | Validate component graphs, compile bound implementations, and stage seal/code publication |
 | `specialization/` | Conservative facts, lexical bindings, call selection, and form handlers |
+| `mezzano-access/` | Independent `snowgrave/mezzano-access` cold lowering for caller-admitted Mezzano record/array/entry access |
 
 Paths are relative to `src/`. MOP objects belong to the disposable build;
 retained plans contain source, types, and layout descriptions. Runtime helpers
@@ -73,11 +74,12 @@ the suites, and `support/host.lisp` supplies test process and allocation adapter
 
 ## Supported fragment
 
-The source cohort contains ordinary `defclass`, `define-condition`, `deftype`,
+The source cohort contains ordinary `defclass`, `defstruct`, `define-condition`, `deftype`,
 `defgeneric`, `defmethod`, `defun`, `defvar`, `defparameter`, `defconstant`,
 `declaim`, short-form `define-method-combination`, and compile-time `defmacro` /
-`progn` / `eval-when` forms (unit-local macros expand in isolation without
-mutating host macro bindings). Source packages must already exist.
+`progn` / `locally` / `eval-when` forms (unit-local macros and compile-time helpers
+expand in isolation without mutating host macro or function bindings). Source packages
+must already exist.
 Public entries accept required, `&optional`, and `&key` parameters with one
 declared domain per required parameter.
 Classes use standard metaclasses, instance slots, and stock initialization.

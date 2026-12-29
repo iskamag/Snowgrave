@@ -27,7 +27,7 @@
          (otherwise ,datum)))))
 
 (defun has-owned-types-p (build)
-  (or (build-classes build) (build-conditions build) (build-types build)))
+  (or (build-classes build) (build-structs build) (build-conditions build) (build-types build)))
 
 (defun deftype-accepts-zero-args-p (build name)
   (let ((form (find-source-definition build 'deftype name)))
@@ -52,6 +52,9 @@
       (compile-definition
        `(defparameter ,type-registry
           ',(append (loop for c in (build-classes build) collect (cons c (open-name build c)))
+                    (loop for s in (build-structs build)
+                          when (source-struct-class-p build s)
+                            collect (cons s (open-name build s)))
                     (loop for c in (build-conditions build) collect (cons c (open-name build c)))
                     (loop for c in (build-types build) collect (cons c (open-name build c))))))
       (compile-definition
@@ -130,6 +133,8 @@
          (or (find-if (lambda (name) (eq type (open-name build name)))
                       (build-classes build))
              (find-if (lambda (name) (eq type (open-name build name)))
+                      (build-structs build))
+             (find-if (lambda (name) (eq type (open-name build name)))
                       (build-conditions build))
              (find-if (lambda (name) (eq type (open-name build name)))
                       (build-types build))
@@ -146,6 +151,7 @@
     (return-from record-slot-type-supported-p nil))
   (cond ((symbolp type)
          (or (member type (build-classes build))
+             (source-struct-p build type)
              (member type (build-conditions build))
              (member type (build-types build))
              (eq (symbol-package type) (find-package :common-lisp))))
@@ -163,6 +169,7 @@
                                     base-string simple-base-string cons)))
          (labels ((native-component-p (part)
                     (cond ((member part (build-classes build)) nil)
+                          ((source-struct-p build part) t)
                           ((member part (build-types build)) t)
                           ((member part (build-conditions build)) t)
                           ((consp part) (and (native-component-p (car part))
@@ -456,10 +463,17 @@
               (build-slot-plans build))
         (emit-form build
           `(defun ,(record-slot-function build operation slot) ,arguments
-             (cond
-               ,@(loop for case in cases
-                       collect `((,(slot-case-predicate case) ,object) ,(slot-case-body case)))
-               (t (,(closed-name build '%record-invalid-slot) ,object ',slot)))))))
+             ,(if (<= (length cases) 4)
+                  `(cond
+                     ,@(loop for case in cases
+                             collect `((,(slot-case-predicate case) ,object) ,(slot-case-body case)))
+                     (t (,(closed-name build '%record-invalid-slot) ,object ',slot)))
+                  `(if (typep ,object 'structure-object)
+                       (case (type-of ,object)
+                         ,@(loop for case in cases
+                                 collect `(,(slot-case-type case) ,(slot-case-body case)))
+                         (otherwise (,(closed-name build '%record-invalid-slot) ,object ',slot)))
+                       (,(closed-name build '%record-invalid-slot) ,object ',slot)))))))
     ;; The runtime-symbol entry point exists only when some admitted operand is
     ;; computed, or when the unbound read's storing restart forwards here.
     (when (usage-symbol-dispatch-p usage operation)
@@ -526,21 +540,25 @@
                      (apply (,(closed-name build '%metadata-class-constructor) ,descriptor) ,initargs)))
                `(t (error 'type-error :datum ,class :expected-type 'symbol))))))))
 
-(defun emit-records (build)
+(defun emit-record-struct (build description)
+  (emit-form
+   build
+   `(defstruct (,(class-description-type description)
+                 (:constructor ,(class-description-allocator description) ())
+                 (:predicate ,(class-description-predicate description))
+                 (:copier nil) (:conc-name nil))
+      (,(class-description-bound-accessor description) 0
+       :type (unsigned-byte ,(max 1 (length (class-description-slots description)))))
+      ,@(mapcar (lambda (slot)
+                  `(,(slot-description-field slot) ,(slot-description-storage-initform slot)
+                    :type ,(slot-description-storage-type slot)))
+                (class-description-slots description)))))
+
+(defun emit-records (build &key (emit-structs t))
   (unless (build-layouts build) (return-from emit-records nil))
-  (dolist (description (build-layouts build))
-    (emit-form
-     build
-     `(defstruct (,(class-description-type description)
-                   (:constructor ,(class-description-allocator description) ())
-                   (:predicate ,(class-description-predicate description))
-                   (:copier nil) (:conc-name nil))
-        (,(class-description-bound-accessor description) 0
-         :type (unsigned-byte ,(max 1 (length (class-description-slots description)))))
-        ,@(mapcar (lambda (slot)
-                    `(,(slot-description-field slot) ,(slot-description-storage-initform slot)
-                      :type ,(slot-description-storage-type slot)))
-                  (class-description-slots description)))))
+  (when emit-structs
+    (dolist (description (build-layouts build))
+      (emit-record-struct build description)))
   (emit-form build
              `(defun ,(closed-name build '%find-initarg) (arguments keys)
                 (loop for (key value) on arguments by #'cddr
@@ -673,6 +691,9 @@
                                 (or ,@(loop for sub in (build-layouts build)
                                             when (member name (class-description-cpl sub))
                                               collect `(,(class-description-predicate sub) ,object)))))
+              ,@(loop for struct-name in (build-structs build)
+                      when (source-struct-class-p build struct-name)
+                        collect `((,struct-name) (typep ,object ',(closed-name build struct-name))))
               ,@(loop for condition in (build-conditions build)
                       collect `((,condition) (typep ,object ',(closed-name build condition))))
               ,@(loop for type-name in (build-types build)

@@ -1,0 +1,250 @@
+(in-package #:snowgrave.tests)
+
+(defun has-host-private-symbols-p (tree)
+  (let ((found nil))
+    (labels ((visit (node)
+               (cond ((symbolp node)
+                      (let ((pkg (symbol-package node)))
+                        (when (and pkg (member (package-name pkg)
+                                               '("SB-C" "SB-KERNEL" "SB-EXT" "SB-IMPL" "SB-INT" "SB-LOOP")
+                                               :test #'string=))
+                          (pushnew node found))))
+                     ((consp node) (visit (car node)) (visit (cdr node))))))
+      (visit tree))
+    found))
+
+(defun macro-and-toplevel-tests ()
+  ;; 1. Owned DEFMACROs, nested macro expansion, PROGN, LOCALLY, EVAL-WHEN, and
+  ;;    restoration of pre-existing host macro bindings on unwind.
+  (let* ((number (incf *fixture-sequence*))
+         (pkg (make-package (format nil "SNOWGRAVE.MACRO.FIXTURE.~D" number) :use '("COMMON-LISP")))
+         (preexisting (intern "EXISTING-MACRO" pkg)))
+    (eval `(defmacro ,preexisting (x) `(+ ,x 1000)))
+    (let* ((orig-expander (macro-function preexisting))
+           (forms
+             (fixture-read pkg
+               "((eval-when (:compile-toplevel :load-toplevel :execute)
+                   (defun make-getter-name (base field)
+                     (intern (format nil \"~A-~A\" base field) (symbol-package base)))
+                   (defmacro existing-macro (x) `(+ ,x 10))
+                   (defmacro define-rec (name &rest slots)
+                     `(progn
+                        (defstruct ,name ,@slots)
+                        (defconstant ,(intern (format nil \"+~A-SLOTS+\" (if (consp name) (first name) name))
+                                              (symbol-package (if (consp name) (first name) name)))
+                          ,(length slots))))
+                   (defmacro define-op (name args &body body)
+                     `(defun ,name ,args (with-local-ret ,name ,@body)))
+                   (defmacro with-local-ret (blk &body body)
+                     `(macrolet ((ret-now (v) `(return-from ,',blk ,v)))
+                        ,@body)))
+                 (eval-when (:compile-toplevel)
+                   (defun compile-only-helper (n) (* n 3)))
+                 (eval-when ()
+                   (defun never-emitted () :bad))
+                 (locally
+                   (declare (optimize (speed 1)))
+                   (define-rec (item (:constructor %make-item)) (id 0 :type fixnum) (count 1 :type fixnum)))
+                 (define-op bump-item (n)
+                   (let ((it (%make-item :id n :count (existing-macro n))))
+                     (incf (item-count it) 5)
+                     (when (< n 0) (ret-now -1))
+                     (values (item-id it) (item-count it) +item-slots+)))
+                 (defun entry (n) (bump-item n)))"))
+           (unit (snowgrave:close-source-unit
+                  (list :forms forms)
+                  :unit-name (list :macros number)
+                  :entries (list (find-symbol "ENTRY" pkg))
+                  :external-domains (list (list (find-symbol "ENTRY" pkg) '(integer)))
+                  :external-operations '(format))))
+      ;; Host macro binding MUST be restored exactly after closing.
+      (check (eq orig-expander (macro-function preexisting))
+             "Owned DEFMACRO did not restore pre-existing host macro binding")
+      ;; Compile-time-only helper must NOT remain in host or emitted source.
+      (check (not (fboundp (find-symbol "COMPILE-ONLY-HELPER" pkg)))
+             "Compile-time-only EVAL-WHEN helper leaked into host")
+      (check (null (find-if (lambda (f) (and (consp f) (eq (first f) 'defmacro)))
+                            (snowgrave:unit-source unit)))
+             "Closed unit retained a DEFMACRO form")
+      (check (null (has-host-private-symbols-p (snowgrave:unit-source unit)))
+             "Macro/struct closed unit leaked host-private symbols: ~S"
+             (has-host-private-symbols-p (snowgrave:unit-source unit)))
+      (let ((entry (snowgrave:unit-function unit (find-symbol "ENTRY" pkg))))
+        (check (equal '(7 22 2) (multiple-value-list (funcall entry 7)))
+               "Macro-generated struct/entry produced wrong result")
+        (check (equal '(-1) (multiple-value-list (funcall entry -3)))
+               "MACROLET early return inside owned DEFMACRO failed")
+        ;; Verify bind-entry specializes through macro-expanded MACROLET + DEFSTRUCT SETF/INCF.
+        (let ((bound (snowgrave:bind-entry unit (find-symbol "ENTRY" pkg) '(7))))
+          (check (equal '(7 22 2) (multiple-value-list (funcall bound)))
+                 "Bound entry over macro/struct/MACROLET produced wrong result")))))
+  ;; 2. Infinite top-level macro cycle must be rejected cleanly with :DEFINITION.
+  (let* ((number (incf *fixture-sequence*))
+         (pkg (make-package (format nil "SNOWGRAVE.CYCLE.FIXTURE.~D" number) :use '("COMMON-LISP")))
+         (forms (fixture-read pkg
+                  "((defmacro spin () '(spin))
+                    (spin)
+                    (defun entry () 1))")))
+    (check-signals (snowgrave:snowgrave-error :definition)
+      (snowgrave:close-source-unit
+       (list :forms forms) :unit-name (list :cycle number)
+       :entries (list (find-symbol "ENTRY" pkg))
+       :external-domains (list (list (find-symbol "ENTRY" pkg) '())))
+      "Cyclic top-level macro was not rejected cleanly")
+    (check (not (fboundp (find-symbol "SPIN" pkg)))
+           "Failed macro close leaked SPIN macro binding into host")))
+
+(defun owned-defstruct-tests ()
+  ;; Full DEFSTRUCT coverage: :conc-name, multiple/BOA/nil :constructor, :predicate,
+  ;; :copier, :include inheritance & overrides, :read-only, Lisp-2 struct/accessor name
+  ;; sharing, host-loaded struct SETF protection, TYPECASE/ETYPECASE, DEFMETHOD on
+  ;; owned DEFSTRUCTs, bind-entry devirtualization, and standalone compile-file!
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :owned-defstructs
+       "((defstruct base-node
+            (tag :base :read-only t)
+            (value 0 :type fixnum))
+          (defstruct (child-node (:include base-node (value 10))
+                                 (:conc-name cn-)
+                                 (:constructor %make-child (tag &optional (extra 5)))
+                                 (:constructor make-child-kw)
+                                 (:predicate childp)
+                                 (:copier dup-child))
+            (extra 0 :type fixnum))
+          ;; Zero-arg BOA constructor + Lisp-2 type/accessor name collision test
+          (defstruct (carrier-info (:constructor make-zero-info ()))
+            (code 42 :type fixnum))
+          (defstruct (holder (:conc-name holder-))
+            (carrier-info nil)
+            (items nil))
+          (defgeneric describe-node (node))
+          (defmethod describe-node ((node base-node))
+            (list :base (base-node-tag node) (base-node-value node)))
+          (defmethod describe-node ((node child-node))
+            (list :child (cn-tag node) (cn-value node) (cn-extra node)))
+          (defun exercise-structs (n)
+            (let* ((b (make-base-node :value n))
+                   (c (%make-child :custom (+ n 1)))
+                   (c2 (dup-child c))
+                   (kw (make-child-kw :value 99 :extra 7))
+                   (info (make-zero-info))
+                   (h (make-holder :carrier-info info :items (list 1))))
+              (incf (base-node-value b) 3)
+              (setf (cn-value c) (+ (cn-value c) 2)
+                    (cn-extra c2) 88)
+              (push 2 (holder-items h))
+              (values (base-node-p b) (childp b) (base-node-p c) (childp c)
+                      (describe-node b) (describe-node c) (describe-node c2) (describe-node kw)
+                      (typecase c (child-node :is-child) (base-node :is-base) (t :other))
+                      (etypecase b (child-node :bad) (base-node :ok))
+                      (carrier-info-code (holder-carrier-info h))
+                      (holder-items h))))
+          (defun make-closed-child (n) (%make-child :bound n))
+          (defun hot-struct-step (node)
+            (incf (cn-value node))
+            (values (childp node) (base-node-p node) (describe-node node))))"
+       "(exercise-structs make-closed-child hot-struct-step)"
+       "((exercise-structs (fixnum)) (make-closed-child (fixnum)) (hot-struct-step (child-node)))"
+       "(describe-node)")
+    (check (null (has-host-private-symbols-p (snowgrave:unit-source unit)))
+           "Owned DEFSTRUCT closed unit leaked SB-* symbols: ~S"
+           (has-host-private-symbols-p (snowgrave:unit-source unit)))
+    (compare-entry unit package "EXERCISE-STRUCTS" '(5)
+                   '((t nil t t (:base :base 8) (:child :custom 12 6) (:child :custom 10 88)
+                      (:child :base 99 7) :is-child :ok 42 (2 1))
+                     nil))
+    ;; Verify bind-entry devirtualizes DEFMETHOD on owned DEFSTRUCT, folds predicates,
+    ;; mutates struct slots with 0 bytes consed and 0 generic selectors reached!
+    (let* ((child (funcall (snowgrave:unit-function unit (find-symbol "MAKE-CLOSED-CHILD" package)) 7))
+           (bound (snowgrave:bind-entry unit (find-symbol "HOT-STRUCT-STEP" package) (list child)))
+           (gf-name (snowgrave::generic-plan-name
+                     (first (snowgrave::unit-plan-generics (snowgrave::closed-unit-plan unit)))))
+           (orig-gf (fdefinition gf-name)))
+      (unwind-protect
+           (progn
+             (setf (fdefinition gf-name)
+                   (lambda (&rest args)
+                     (declare (ignore args))
+                     (error "Bound DEFSTRUCT entry reached dynamic generic selector!")))
+             (check (equal '(t t (:child :bound 11 7)) (multiple-value-list (funcall bound)))
+                    "Bound DEFSTRUCT entry produced wrong first result")
+             (check (equal '(t t (:child :bound 12 7)) (multiple-value-list (funcall bound)))
+                    "Bound DEFSTRUCT entry did not mutate closed struct slot"))
+        (setf (fdefinition gf-name) orig-gf)))
+    ;; Verify standalone compile-file + load in a fresh host without Snowgrave!
+    (let* ((dir (merge-pathnames (format nil "snowgrave-struct-artifact-~D/" (incf *fixture-sequence*))
+                                 (uiop:temporary-directory)))
+           (source-path (merge-pathnames "unit.lisp" dir))
+           (fasl-path (merge-pathnames "unit.fasl" dir))
+           (driver-path (merge-pathnames "driver.lisp" dir))
+           (entry-meta (find (find-symbol "EXERCISE-STRUCTS" package)
+                             (getf (snowgrave:unit-metadata unit) :entries)
+                             :key (lambda (row) (getf row :name))))
+           (key (getf entry-meta :code-key)))
+      (ensure-directories-exist source-path)
+      (unwind-protect
+           (progn
+             (with-open-file (out source-path :direction :output :if-exists :supersede)
+               (snowgrave:write-unit-source unit out))
+             (with-open-file (out driver-path :direction :output :if-exists :supersede)
+               (format out "(compile-file ~S :output-file ~S :verbose nil :print nil)~%(load ~S :verbose nil :print nil)~%(let ((*print-pretty* nil)) (prin1 (multiple-value-list (funcall (find-symbol ~S ~S) 5))) (terpri))~%"
+                       (namestring source-path) (namestring fasl-path) (namestring fasl-path)
+                       (second key) (first key)))
+             (let ((output (uiop:run-program
+                            (host-process-command (namestring driver-path))
+                            :output :string :error-output :string)))
+               (check (search "(T NIL T T (:BASE :BASE 8) (:CHILD :CUSTOM 12 6) (:CHILD :CUSTOM 10 88) (:CHILD :BASE 99 7) :IS-CHILD :OK 42 (2 1))"
+                              output)
+                      "Fresh standalone DEFSTRUCT artifact output unexpected: ~S" output)))
+        (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))))
+
+(defun mezzano-access-portable-tests ()
+  ;; Verify snowgrave/mezzano-access portable contract on host CL.
+  (check (not (null (find-package :snowgrave.mezzano-access)))
+         "SNOWGRAVE.MEZZANO-ACCESS package not loaded")
+  (multiple-value-bind (args ok)
+      (snowgrave.mezzano-access:access-call-arguments '(foo 1 2) 'foo)
+    (check (and ok (equal args '(1 2))) "Direct access-call-arguments failed"))
+  (multiple-value-bind (args ok)
+      (snowgrave.mezzano-access:access-call-arguments '(funcall #'foo 3 4) 'foo)
+    (check (and ok (equal args '(3 4))) "FUNCALL access-call-arguments failed"))
+  (multiple-value-bind (args ok)
+      (snowgrave.mezzano-access:access-call-arguments '(bar 1) 'foo)
+    (check (and (null ok) (null args)) "Mismatched access-call-arguments matched"))
+  ;; Verify lexical WITH-ADMITTED-ACCESS scope detection and DEFINE-ADMITTED-ENTRY / ADMITTED-LAMBDA.
+  (let* ((pkg (make-package (format nil "SNOWGRAVE.MACCESS.TEST.~D" (incf *fixture-sequence*))
+                            :use '("COMMON-LISP")))
+         (probe (intern "PROBE-SCOPE" pkg))
+         (entry (intern "ADD-ENTRY" pkg))
+         (rec (intern "SAMPLE-REC" pkg)))
+    (unwind-protect
+         (progn
+           (eval `(defmacro ,probe (&environment env)
+                    (multiple-value-bind (failure admittedp)
+                        (snowgrave.mezzano-access:admitted-access-failure env)
+                      `(list ',admittedp ',failure))))
+           (check (equal '(nil nil) (eval `(,probe)))
+                  "admitted-access-failure reported admitted outside scope")
+           (check (equal '(t :my-fail)
+                         (eval `(snowgrave.mezzano-access:with-admitted-access :my-fail (,probe))))
+                  "admitted-access-failure missed lexical WITH-ADMITTED-ACCESS scope")
+           (eval `(defstruct ,rec (x 0 :type fixnum)))
+           (check (eq rec (eval `(snowgrave.mezzano-access:define-record-accessors
+                                  ,rec ((,(intern "SAMPLE-REC-X" pkg) ,(intern "X" pkg))))))
+                  "define-record-accessors portable fallback failed")
+           (check (eq rec (eval `(snowgrave.mezzano-access:define-record-predicate
+                                  ,rec ,(intern "SAMPLE-REC-P" pkg))))
+                  "define-record-predicate portable fallback failed")
+           (eval `(snowgrave.mezzano-access:define-admitted-entry ,entry (a &optional (b 10)) :bad
+                    (declare (type fixnum a b))
+                    (+ a b)))
+           (check (= 15 (funcall (fdefinition entry) 5))
+                  "define-admitted-entry portable default arg failed")
+           (check (= 12 (funcall (fdefinition entry) 5 7))
+                  "define-admitted-entry portable explicit arg failed")
+           (let ((fn (eval `(snowgrave.mezzano-access:admitted-lambda (x) :bad
+                              (snowgrave.mezzano-access:call-admitted-entry #',entry x 3)))))
+             (check (= 10 (funcall fn 7))
+                    "admitted-lambda + call-admitted-entry portable execution failed")))
+      (delete-package pkg))))

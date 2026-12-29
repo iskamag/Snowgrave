@@ -175,7 +175,8 @@
     (dolist (form (build-forms build))
       (case (first form)
         (define-condition (scan-condition-forms build usage form))
-        (deftype nil)
+        (defstruct (scan-struct-usage build usage form))
+        ((deftype declaim) nil)
         (otherwise (scan-usage-form build usage form))))
     (scan-class-accessors build usage)
     (scan-class-defaults build usage)
@@ -186,8 +187,6 @@
 (defun usage-needs-metadata-p (usage)
   "The logical class table is the only route to a non-literal class operand."
   (or (usage-flag-p usage 'make-instance)
-      ;; EQUALP distinguishes logical classes from native structures.
-      (usage-flag-p usage 'equalp)
       (loop for flag being the hash-keys of (usage-flags usage)
             thereis (metadata-operation-name flag))))
 

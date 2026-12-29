@@ -166,11 +166,16 @@ preserving declarations via LOCALLY without touching binding/declaration syntax.
 (defun normalize-owned-source (build)
   "Freeze owned bodies and initializers once, preserving names and literals."
   (let ((*unit-macro-expanders* (build-macro-expanders build))
+        (*source-struct-accessors* (build-struct-accessor-set build))
         (environment
           (cl-environments:augment-environment
            nil :function (remove-duplicates (append (build-functions build)
                                                     (build-generics build)
-                                                    (build-condition-accessors build))
+                                                    (build-condition-accessors build)
+                                                    (build-struct-constructors build)
+                                                    (build-struct-predicates build)
+                                                    (build-struct-copiers build)
+                                                    (build-struct-accessors build))
                                             :test #'equal))))
     (setf (build-forms build)
           (mapcar
@@ -182,6 +187,7 @@ preserving declarations via LOCALLY without touching binding/declaration syntax.
                   (list* 'defun (second form) (rest normalized))))
                (defmethod (normalize-source-method form environment))
                (defclass (normalize-source-class form environment))
+               (defstruct (normalize-struct-definition form environment))
                (define-condition (normalize-source-condition form environment))
                (deftype form)
                ((defvar defparameter defconstant)

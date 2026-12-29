@@ -13,8 +13,16 @@
 (defun generic-axis-cuts (build methods position)
   (let* ((specializers (remove-duplicates
                        (mapcar (lambda (method) (nth position (closer-mop:method-specializers method))) methods)))
-         (native (remove-if (lambda (class) (or (eq class (find-class t))
-                                               (source-class-for-metaobject build class))) specializers)))
+         (owned-specializers
+           (remove-if-not (lambda (class)
+                            (or (source-class-for-metaobject build class)
+                                (source-struct-for-metaobject build class)))
+                          specializers))
+         (native (remove-if (lambda (class)
+                              (or (eq class (find-class t))
+                                  (source-class-for-metaobject build class)
+                                  (source-struct-for-metaobject build class)))
+                            specializers)))
     (when (every (lambda (class) (eq class (find-class t))) specializers)
       (return-from generic-axis-cuts (list (make-dispatch-cut :kind :any :type t :class (find-class t)))))
     ;; Nested or disjoint native cuts have an exact nominal representative.
@@ -27,27 +35,41 @@
           (unsupported :native-partition "Overlapping native classes ~S and ~S need an explicit partition."
                        (cl:class-name (first tail)) (cl:class-name other)))))
     (setf native (stable-sort native #'> :key (lambda (class) (length (closer-mop:class-precedence-list class)))))
-    (let* ((owned-specializers
-             (remove-if-not (lambda (class) (source-class-for-metaobject build class)) specializers))
-           (relevant-records
+    (let* ((relevant-records
              (when owned-specializers
                (loop for name in (build-classes build)
                      for class = (source-specializer-class build name)
                      for cpl = (closer-mop:class-precedence-list class)
                      when (some (lambda (spec) (member spec cpl)) owned-specializers)
-                       collect (make-dispatch-cut :kind :record :type name :class class)))))
+                       collect (make-dispatch-cut :kind :record :type name :class class))))
+           (relevant-structs
+             (when owned-specializers
+               (stable-sort
+                (loop for name in (build-structs build)
+                      for class = (and (source-struct-class-p build name)
+                                       (source-specializer-class build name))
+                      for cpl = (and class (closer-mop:class-precedence-list class))
+                      when (and cpl (some (lambda (spec) (member spec cpl)) owned-specializers))
+                        collect (make-dispatch-cut :kind :struct :type name :class class))
+                #'>
+                :key (lambda (cut) (length (closer-mop:class-precedence-list (dispatch-cut-class cut))))))))
       (append relevant-records
+              relevant-structs
               (loop for tail on native for index from 0
                     collect (make-dispatch-cut :kind :native :type (cl:class-name (first tail)) :class (first tail)
                                        :excluded (mapcar #'cl:class-name (subseq native 0 index))))
               (list (make-dispatch-cut :kind :other :type t :class (find-class t)
                                        :excluded (append (mapcar #'dispatch-cut-type relevant-records)
+                                                         (mapcar #'dispatch-cut-type relevant-structs)
                                                          (mapcar #'cl:class-name native))))))))
 
 (defun axis-cut-test (build cut value)
   (case (dispatch-cut-kind cut)
     (:any t)
     (:record (closed-exact-class-test build (dispatch-cut-type cut) value))
+    (:struct
+     `(and (typep ,value 'structure-object)
+           (eq (type-of ,value) ',(closed-name build (dispatch-cut-type cut)))))
     ;; Every admitted native specializer is a CL built-in-class other than T,
     ;; strictly disjoint from every closed DEFSTRUCT record class.
     (:native
@@ -60,9 +82,12 @@
      (let ((excluded (dispatch-cut-excluded cut)))
        (if excluded
            `(not (or ,@(mapcar (lambda (name)
-                                 (if (source-class-p build name)
-                                     (closed-exact-class-test build name value)
-                                     `(typep ,value ',name)))
+                                 (cond ((source-class-p build name)
+                                        (closed-exact-class-test build name value))
+                                       ((source-struct-class-p build name)
+                                        `(and (typep ,value 'structure-object)
+                                              (eq (type-of ,value) ',(closed-name build name))))
+                                       (t `(typep ,value ',name))))
                                excluded)))
            t)))))
 
@@ -125,14 +150,42 @@
         collect (apply #'* (mapcar #'length (rest tail)))))
 
 (defun method-axis-index-form (build axis argument)
-  ;; Exact owned classes and admitted native cuts partition one argument.
-  ;; The final remainder is exhaustive after all preceding tests fail.
-  (if (rest axis)
-      `(cond ,@(loop for tail on axis for index from 0
-                     collect `(,(if (rest tail) (axis-cut-test build (first tail) argument) t)
-                                ,index)))
-      ;; A single cut accepts every value, so the index is constant.
-      0))
+  ;; Exact owned classes, owned structs, and admitted native cuts partition one
+  ;; argument. Dispatch owned records/structs via O(1) CASE over TYPE-OF to
+  ;; avoid O(N^3) negated-type intersections in large multi-system units.
+  (let ((struct-or-record-cuts
+          (loop for cut in axis for index from 0
+                when (member (dispatch-cut-kind cut) '(:record :struct))
+                  collect (cons cut index))))
+    (cond
+      ((null (rest axis)) 0)
+      ((and (<= (length struct-or-record-cuts) 4)
+            (notany (lambda (pair) (eq (dispatch-cut-kind (car pair)) :struct))
+                    struct-or-record-cuts))
+       `(cond ,@(loop for tail on axis for index from 0
+                      collect `(,(if (rest tail) (axis-cut-test build (first tail) argument) t)
+                                 ,index))))
+      (t
+       (let ((non-record-cuts (loop for cut in axis for index from 0
+                                    unless (member (dispatch-cut-kind cut) '(:record :struct))
+                                      collect (cons cut index)))
+             (hit (gensym "RECORD-INDEX")))
+         `(let ((,hit (when (typep ,argument 'structure-object)
+                        (case (type-of ,argument)
+                          ,@(loop for (cut . index) in struct-or-record-cuts
+                                  for closed-type = (if (eq (dispatch-cut-kind cut) :record)
+                                                        (class-description-type
+                                                         (find-record-class build (dispatch-cut-type cut)))
+                                                        (closed-name build (dispatch-cut-type cut)))
+                                  collect `(,closed-type ,index))))))
+            (if ,hit ,hit
+                (cond
+                  ,@(loop for tail on non-record-cuts
+                          for (cut . index) = (first tail)
+                          collect `(,(if (rest tail)
+                                         `(typep ,argument ',(dispatch-cut-type cut))
+                                         t)
+                                    ,index))))))))))
 
 (defun generic-method-groups (build generic gf axes)
   "Group cell indices by the MOP's ordered applicable-method list."
@@ -201,11 +254,21 @@
   ;; Projection is explicit: class metaobjects stay in builder-only cuts.
   (mapcar (lambda (axis)
             (mapcar (lambda (cut)
-                      (make-dispatch-domain
-                       :kind (dispatch-cut-kind cut)
-                       :type (if (eq (dispatch-cut-kind cut) :record)
-                                 (class-description-type (find-record-class build (dispatch-cut-type cut)))
-                                 (dispatch-cut-type cut))))
+                      (case (dispatch-cut-kind cut)
+                        (:record
+                         (make-dispatch-domain
+                          :kind :record
+                          :type (class-description-type (find-record-class build (dispatch-cut-type cut)))))
+                        (:struct
+                         (make-dispatch-domain
+                          :kind :struct
+                          :type (closed-name build (dispatch-cut-type cut))
+                          :excluded (mapcar (lambda (d) (closed-name build d))
+                                            (struct-descendants build (dispatch-cut-type cut)))))
+                        (otherwise
+                         (make-dispatch-domain
+                          :kind (dispatch-cut-kind cut)
+                          :type (dispatch-cut-type cut)))))
                     axis))
           axes))
 

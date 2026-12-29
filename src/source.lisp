@@ -84,9 +84,7 @@
        (unsupported :definition "Unsupported DECLAIM specifier ~S." spec)))))
 
 (defun declaim-owned-name-p (build name)
-  (or (member name (build-functions build) :test #'equal)
-      (member name (build-generics build) :test #'equal)
-      (member name (build-condition-accessors build) :test #'equal)))
+  (source-function-p build name))
 
 (defun validate-declaim-targets (build)
   (dolist (form (build-forms build))
@@ -117,7 +115,7 @@
 (defun rewrite-declaim-name (build name phase)
   (unless (declaim-owned-name-p build name)
     (unsupported :definition "DECLAIM target ~S is not source-owned." name))
-  (mapped-name build name phase))
+  (mapped-function-name build name phase))
 
 (defun rewrite-declaim-definition (build form phase)
   (let ((specs nil))
@@ -172,13 +170,14 @@
                (t (values nil nil)))))
     (eval-expr form)))
 
-(defun compile-unit-macro (name lambda-list body prior-macros constants)
+(defun compile-unit-macro (name lambda-list body prior-macros constants helpers)
   "Compile a unit-owned DEFMACRO into an isolated expander without mutating host macro bindings."
   (let ((*captured-macro-function* nil)
         (capture (gensym "CAPTURE-MACRO"))
         (const-bindings (loop for (cname . cval) in constants
                               unless (constantp cname)
-                                collect `(,cname ',cval))))
+                                collect `(,cname ',cval)))
+        (helper-defs (reverse helpers)))
     (labels ((wrap-macros (remaining inner)
                (if (null remaining)
                    inner
@@ -191,17 +190,18 @@
                                               (setf *captured-macro-function* (macro-function ',name env))
                                               nil))
                                    (,capture))))
-             (wrapped (if const-bindings `(symbol-macrolet ,const-bindings ,core) core)))
+             (with-helpers (if helper-defs `(labels ,helper-defs ,core) core))
+             (wrapped (if const-bindings `(symbol-macrolet ,const-bindings ,with-helpers) with-helpers)))
         (compile-definition wrapped)))
     (or *captured-macro-function*
         (unsupported :definition "Could not capture macro expander for ~S." name))))
 
 (defparameter *core-top-level-operators*
-  '(define-method-combination defclass define-condition deftype
+  '(define-method-combination defclass defstruct define-condition deftype
     defgeneric defmethod defun defvar defparameter defconstant declaim))
 
 (defun expand-owned-source (build)
-  "Flatten top-level PROGN/EVAL-WHEN, compile unit-owned DEFMACROs, and expand top-level macro calls."
+  "Flatten top-level PROGN/LOCALLY/EVAL-WHEN, compile unit-owned DEFMACROs, and expand top-level macro calls."
   (let ((forms (build-forms build))
         (result nil))
     (unless (and forms (ignore-errors (list-length forms)))
@@ -218,15 +218,28 @@
                    (unsupported :redefinition "Repeated source definitions require a new unit."))
                  (let ((expander (compile-unit-macro name lambda-list body
                                                      (build-macros build)
-                                                     (build-macro-constants build))))
+                                                     (build-macro-constants build)
+                                                     (build-macro-helpers build))))
                    (push (cons name expander) (build-macro-expanders build))
                    (push (list* name lambda-list body) (build-macros build)))))
-             (process (form compile-only-p)
+             (register-compile-helper (form)
+               (when (and (>= (length form) 3) (symbolp (second form)) (listp (third form)))
+                 (let ((entry (list* (second form) (third form) (cdddr form))))
+                   (setf (build-macro-helpers build)
+                         (cons entry (remove (second form) (build-macro-helpers build) :key #'first :test #'eq))))))
+             (process (form compile-only-p &optional (depth 0))
+               (when (> depth 64)
+                 (unsupported :definition "Cyclic or excessively nested macro expansion for ~S."
+                              (if (consp form) (first form) form)))
                (cond
                  ((not (consp form))
                   (unless compile-only-p (push form result)))
                  ((eq (first form) 'progn)
-                  (dolist (sub (rest form)) (process sub compile-only-p)))
+                  (dolist (sub (rest form)) (process sub compile-only-p depth)))
+                 ((eq (first form) 'locally)
+                  (multiple-value-bind (prefix executable) (body-parts (rest form))
+                    (declare (ignore prefix))
+                    (dolist (sub executable) (process sub compile-only-p depth))))
                  ((eq (first form) 'eval-when)
                   (unless (and (consp (rest form)) (listp (second form)))
                     (unsupported :definition "Invalid EVAL-WHEN ~S." form))
@@ -234,10 +247,20 @@
                          (runtime-p (and (not compile-only-p)
                                          (intersection situations '(:load-toplevel load :execute eval))))
                          (compile-p (intersection situations '(:compile-toplevel compile))))
-                    (cond (runtime-p (dolist (sub (cddr form)) (process sub nil)))
-                          (compile-p (dolist (sub (cddr form)) (process sub t))))))
+                    (cond ((and runtime-p compile-p)
+                           (dolist (sub (cddr form))
+                             (when (and (consp sub) (eq (first sub) 'defun))
+                               (register-compile-helper sub))
+                             (process sub nil depth)))
+                          (runtime-p (dolist (sub (cddr form)) (process sub nil depth)))
+                          (compile-p (dolist (sub (cddr form)) (process sub t depth))))))
                  ((eq (first form) 'defmacro)
                   (register-macro form))
+                 ((eq (first form) 'export)
+                  ;; Top-level EXPORT is package metadata, not a runtime definition.
+                  nil)
+                 ((and compile-only-p (eq (first form) 'defun))
+                  (register-compile-helper form))
                  ((and compile-only-p (eq (first form) 'defconstant))
                   (when (and (symbolp (second form)) (cddr form))
                     (multiple-value-bind (val ok)
@@ -257,10 +280,10 @@
                   (let ((expander (or (cdr (assoc (first form) (build-macro-expanders build) :test #'eq))
                                       (macro-function (first form)))))
                     (if expander
-                        (process (funcall expander form nil) nil)
+                        (process (funcall expander form nil) nil (1+ depth))
                         (push form result))))
                  (t (push form result)))))
-      (dolist (form forms) (process form nil)))
+      (dolist (form forms) (process form nil 0)))
     (setf (build-forms build) (nreverse result))
     build))
 
@@ -271,67 +294,89 @@
     (dolist (form forms)
       (unless (consp form)
         (unsupported :definition "Invalid definition ~S." form))
-      (if (eq (first form) 'declaim)
-          (validate-declaim-form form)
-          (progn
-            (unless (function-name-p (second form))
-              (unsupported :definition "Invalid definition ~S." form))
-            (case (first form)
-              (define-method-combination
-               (when (and (cddr form) (listp (third form)))
-                 (unsupported :method-combination "Long-form method combination ~S needs a source producer." (second form)))
-               (unless (and (symbolp (second form)) (evenp (length (cddr form)))
-                            (loop for (key) on (cddr form) by #'cddr
-                                  always (member key '(:operator :identity-with-one-argument :documentation))))
-                 (unsupported :method-combination "Invalid short method combination ~S." (second form))))
-              (defclass
-               (push (second form) (build-classes build))
-               (dolist (slot (fourth form))
-                 (when (consp slot)
-                   (loop for (key value) on (rest slot) by #'cddr
-                         do (case key
-                              (:reader (pushnew value (build-generics build) :test #'equal))
-                              (:writer (pushnew value (build-generics build) :test #'equal))
-                              (:accessor (pushnew value (build-generics build) :test #'equal)
-                                         (pushnew (list 'setf value) (build-generics build) :test #'equal)))))))
-              (define-condition
-               (unless (and (symbolp (second form)) (listp (third form)) (listp (fourth form)))
-                 (unsupported :definition "Invalid DEFINE-CONDITION ~S." form))
-               (push (second form) (build-conditions build))
-               (dolist (slot (fourth form))
-                 (when (consp slot)
-                   (loop for (key value) on (rest slot) by #'cddr
-                         do (case key
-                              (:reader (pushnew value (build-condition-accessors build) :test #'equal))
-                              (:writer (pushnew value (build-condition-accessors build) :test #'equal))
-                              (:accessor (pushnew value (build-condition-accessors build) :test #'equal)
-                                         (pushnew (list 'setf value) (build-condition-accessors build) :test #'equal)))))))
-              (deftype
-               (unless (and (symbolp (second form)) (listp (third form)))
-                 (unsupported :definition "Invalid DEFTYPE ~S." form))
-               (push (second form) (build-types build)))
-              (defgeneric (pushnew (second form) (build-generics build) :test #'equal))
-              (defmethod (push form (build-method-sources build))
-                         (pushnew (second form) (build-generics build) :test #'equal))
-              (defun (push (second form) (build-functions build)))
-              ((defvar defparameter defconstant)
-               (push (second form) (build-globals build))
-               (when (eq (first form) 'defconstant) (push (second form) (build-constants build))))
-              (otherwise (unsupported :definition "Unsupported top-level form ~S." (first form)))))))
+      (cond
+        ((eq (first form) 'declaim)
+         (validate-declaim-form form))
+        ((eq (first form) 'defstruct)
+         (register-source-struct build form))
+        (t
+         (unless (function-name-p (second form))
+           (unsupported :definition "Invalid definition ~S." form))
+         (case (first form)
+           (define-method-combination
+            (when (and (cddr form) (listp (third form)))
+              (unsupported :method-combination "Long-form method combination ~S needs a source producer." (second form)))
+            (unless (and (symbolp (second form)) (evenp (length (cddr form)))
+                         (loop for (key) on (cddr form) by #'cddr
+                               always (member key '(:operator :identity-with-one-argument :documentation))))
+              (unsupported :method-combination "Invalid short method combination ~S." (second form))))
+           (defclass
+            (push (second form) (build-classes build))
+            (dolist (slot (fourth form))
+              (when (consp slot)
+                (loop for (key value) on (rest slot) by #'cddr
+                      do (case key
+                           (:reader (pushnew value (build-generics build) :test #'equal))
+                           (:writer (pushnew value (build-generics build) :test #'equal))
+                           (:accessor (pushnew value (build-generics build) :test #'equal)
+                                      (pushnew (list 'setf value) (build-generics build) :test #'equal)))))))
+           (define-condition
+            (unless (and (symbolp (second form)) (listp (third form)) (listp (fourth form)))
+              (unsupported :definition "Invalid DEFINE-CONDITION ~S." form))
+            (push (second form) (build-conditions build))
+            (dolist (slot (fourth form))
+              (when (consp slot)
+                (loop for (key value) on (rest slot) by #'cddr
+                      do (case key
+                           (:reader (pushnew value (build-condition-accessors build) :test #'equal))
+                           (:writer (pushnew value (build-condition-accessors build) :test #'equal))
+                           (:accessor (pushnew value (build-condition-accessors build) :test #'equal)
+                                      (pushnew (list 'setf value) (build-condition-accessors build) :test #'equal)))))))
+           (deftype
+            (unless (and (symbolp (second form)) (listp (third form)))
+              (unsupported :definition "Invalid DEFTYPE ~S." form))
+            (push (second form) (build-types build)))
+           (defgeneric (pushnew (second form) (build-generics build) :test #'equal))
+           (defmethod (push form (build-method-sources build))
+                      (pushnew (second form) (build-generics build) :test #'equal))
+           (defun (push (second form) (build-functions build)))
+           ((defvar defparameter defconstant)
+            (push (second form) (build-globals build))
+            (setf (gethash (second form) (build-global-set build)) t)
+            (when (eq (first form) 'defconstant)
+              (push (second form) (build-constants build))
+              (setf (gethash (second form) (build-constant-set build)) t)))
+           (otherwise (unsupported :definition "Unsupported top-level form ~S." (first form)))))))
     (setf (build-classes build) (nreverse (build-classes build))
+          (build-structs build) (nreverse (build-structs build))
+          (build-struct-accessors build) (nreverse (build-struct-accessors build))
+          (build-struct-constructors build) (nreverse (build-struct-constructors build))
+          (build-struct-predicates build) (nreverse (build-struct-predicates build))
+          (build-struct-copiers build) (nreverse (build-struct-copiers build))
           (build-conditions build) (nreverse (build-conditions build))
           (build-condition-accessors build) (nreverse (build-condition-accessors build))
           (build-types build) (nreverse (build-types build))
           (build-functions build) (nreverse (build-functions build))
           (build-generics build) (nreverse (build-generics build))
           (build-method-sources build) (nreverse (build-method-sources build)))
-    (dolist (names (list (build-classes build) (build-conditions build) (build-types build)
-                        (build-functions build) (build-globals build)
-                        (append (build-functions build) (build-generics build)
-                                (build-condition-accessors build)
-                                (mapcar #'first (build-macros build)))
-                        (loop for form in forms when (eq (first form) 'define-method-combination)
-                              collect (second form))))
+    (dolist (fn (append (build-functions build) (build-generics build)
+                        (build-condition-accessors build)
+                        (build-struct-constructors build)
+                        (build-struct-predicates build)
+                        (build-struct-copiers build)))
+      (setf (gethash fn (build-function-set build)) t))
+    (dolist (names (list (append (build-classes build) (build-structs build))
+                         (build-conditions build) (build-types build)
+                         (build-functions build) (build-globals build)
+                         (append (build-functions build) (build-generics build)
+                                 (build-condition-accessors build)
+                                 (build-struct-constructors build)
+                                 (build-struct-predicates build)
+                                 (build-struct-copiers build)
+                                 (build-struct-accessors build)
+                                 (mapcar #'first (build-macros build)))
+                         (loop for form in forms when (eq (first form) 'define-method-combination)
+                               collect (second form))))
       (unless (= (length names) (length (remove-duplicates names :test #'equal)))
         (unsupported :redefinition "Repeated source definitions require a new unit.")))
     (dolist (name (append (build-classes build) (build-conditions build)
@@ -398,7 +443,7 @@
     ((consp form)
      ;; Preserve general compile-time expander expressions while mapping owned types/constants.
      (mapcar (lambda (part) (rewrite-type-body-form build part phase)) form))
-    ((and (symbolp form) (member form (build-constants build)))
+    ((source-constant-p build form)
      (mapped-name build form phase))
     (t form)))
 
@@ -411,6 +456,7 @@
 
 (defun open-definition (build form)
   (case (first form)
+    (defstruct (rewrite-struct-definition build form :open))
     (defclass
      (map-class-definition
       form (lambda (name) (if (source-class-p build name) (open-name build name) name))
@@ -441,8 +487,11 @@
            `(closer-mop:defmethod ,(if (member name '(initialize-instance shared-initialize)) name (open-name build name))
                 ,@qualifiers
                 ,(mapcar (lambda (item)
-                           (if (and (consp item) (source-class-p build (second item)))
-                               (list (first item) (open-name build (second item))) item)) lambda-list)
+                           (if (and (consp item)
+                                    (or (source-class-p build (second item))
+                                        (source-struct-class-p build (second item))))
+                               (list (first item) (open-name build (second item))) item))
+                         lambda-list)
               ,@(cddr (rewrite-form build `(lambda ,(ordinary-method-lambda-list lambda-list)
                                              ,@(build-optimize-declarations build)
                                              ,@prefix

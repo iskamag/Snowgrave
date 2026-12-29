@@ -102,9 +102,13 @@
 (defun specialize-setf-form (configuration form environment)
   (unless (evenp (length (rest form)))
     (unsupported :configuration-form "Malformed configured SETF: ~S." form))
-  (let ((pairs nil) (result (literal-fact nil)))
+  (let ((pairs nil) (result (literal-fact nil))
+        (struct-table (unit-plan-struct-accessor-table (configuration-plan configuration))))
     (loop for (place value) on (rest form) by #'cddr
-          do (unless (and (consp place) (member (first place) '(aref svref sbit bit gethash)))
+          do (unless (and (consp place)
+                          (or (member (first place) *standard-native-places*)
+                              (and struct-table (symbolp (first place))
+                                   (gethash (first place) struct-table))))
                (unsupported :configuration-form "Unsupported configured place ~S." place))
           (multiple-value-bind (operands operand-facts) (specialize-arguments configuration (rest place) environment)
             (multiple-value-bind (new fact) (specialize-form configuration value environment)
@@ -435,6 +439,17 @@
      (multiple-value-bind (new fact) (specialize-form configuration (third form) environment)
        (audit-callable-transfer configuration fact 'return-from)
        (values `(return-from ,(second form) ,new) fact)))
+    (catch
+     (multiple-value-bind (tag tag-fact) (specialize-form configuration (second form) environment)
+       (audit-callable-transfer configuration tag-fact 'catch)
+       (multiple-value-bind (body fact) (specialize-body configuration (cddr form) environment)
+         (values `(catch ,tag ,@body) (make-fact :owned-callable (fact-owned-callable fact))))))
+    (throw
+     (multiple-value-bind (tag tag-fact) (specialize-form configuration (second form) environment)
+       (audit-callable-transfer configuration tag-fact 'throw)
+       (multiple-value-bind (val val-fact) (specialize-form configuration (third form) environment)
+         (audit-callable-transfer configuration val-fact 'throw)
+         (values `(throw ,tag ,val) (make-fact)))))
     (go (values form (make-fact)))
     (tagbody
      (let ((block-env (copy-lexical-facts environment)))
