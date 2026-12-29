@@ -35,7 +35,8 @@
                       (env-bind inner name new))))))))
       (dolist (form forms)
         (multiple-value-bind (new value) (specialize-form configuration form inner)
-          (push new result) (setf fact value)))
+          (push new result) (setf fact value)
+          (when (form-diverges-p new inner) (return))))
       (env-sync-outer environment inner assigned)
       (values (append prefix (nreverse result)) fact))))
 

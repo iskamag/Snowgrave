@@ -7,10 +7,10 @@
 (defstruct env-binding name id fact)
 (defstruct lambda-source form environment)
 
-(defstruct fact (type t) value known callable (owned-callable nil :type boolean)
+(defstruct fact (type t) value known role-values callable (owned-callable nil :type boolean)
            (mutable nil) (declared-type t) (refinement nil))
 
-(defstruct specialization name fact source)
+(defstruct specialization name fact source (referenced nil :type boolean))
 
 (defstruct local-source name definition environment scope)
 
@@ -178,14 +178,18 @@
   (or (fact-callable fact)
       (and (fact-known fact) (symbolp (fact-value fact)) (fact-value fact))))
 
+(defun fact-identity-key (configuration value)
+  (if (or (symbolp value) (numberp value) (characterp value)) value
+      (or (gethash value (configuration-identities configuration))
+          (setf (gethash value (configuration-identities configuration)) (gensym "IDENTITY")))))
+
 (defun fact-key (configuration fact)
   (let ((callable (fact-callable fact)))
     (list (fact-type fact) (fact-known fact)
           (when (fact-known fact)
-            (let ((value (fact-value fact)))
-              (if (or (symbolp value) (numberp value) (characterp value)) value
-                  (or (gethash value (configuration-identities configuration))
-                      (setf (gethash value (configuration-identities configuration)) (gensym "IDENTITY"))))))
+            (fact-identity-key configuration (fact-value fact)))
+          (when (fact-role-values fact)
+            (mapcar (lambda (v) (fact-identity-key configuration v)) (fact-role-values fact)))
           ;; Compare lambda syntax within the same contour. Do not descend into
           ;; lexical records: recursive LABELS scopes can contain cycles.
           (if (lambda-source-p callable)

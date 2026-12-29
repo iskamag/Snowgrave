@@ -4,6 +4,7 @@
 ;;; walker representation. CL-FORM-TYPES supplies lexical traversal through
 ;;; the portable CL-ENVIRONMENTS interface; no inferred compiler IR is used.
 (defvar *source-local-functions* nil)
+(defvar *unit-macro-expanders* nil)
 
 (defparameter *standard-native-places* '(aref svref sbit bit gethash))
 
@@ -28,11 +29,19 @@
 (defun source-lexical-variable-p (name environment)
   (eq (cl-environments:variable-information name environment) :lexical))
 
-(defun protect-record-places (form)
+(defun expand-symbol-macro-place (node env)
+  "Expand lexical/global symbol-macro places once per step until a non-macro place appears."
+  (loop while (symbolp node) do
+    (multiple-value-bind (expanded changed) (cl-environments:macroexpand-1 node env)
+      (if changed (setf node expanded) (return))))
+  node)
+
+(defun protect-record-places (form env)
   ;; Let the host implement modifying macros, but present SLOT-VALUE as an
   ;; ordinary functional place. Their expansions then retain a portable SETF
   ;; function call instead of embedding the host's private CLOS writer.
   (labels ((place (node)
+             (setf node (expand-symbol-macro-place node env))
              (cond ((atom node) node)
                    ((eq (first node) 'quote) node)
                    (t (cons (if (eq (first node) 'slot-value) '%source-slot-value (first node))
@@ -91,6 +100,39 @@
       (assert
        (values `(assert ,(walk (second form))
                   ,(mapcar #'walk (third form)) ,@(mapcar #'walk (cdddr form))) t))
+      (dolist
+       ;; Normalize DOLIST with an immutable outer empty-list guard so configured
+       ;; specialization folds (DOLIST (x NIL) ...) without walking the dead body.
+       (destructuring-bind (var list-form &optional result-form) (second form)
+         (let ((init-var (gensym "LIST-INIT"))
+               (list-var (gensym "LIST"))
+               (next-tag (gensym "NEXT"))
+               (decls nil) (exec (cddr form)))
+           (loop while (and (consp (first exec)) (eq (caar exec) 'declare))
+                 do (push (pop exec) decls))
+           (setf decls (nreverse decls))
+           (let ((special-decls
+                   (loop for d in decls
+                         for specs = (remove-if-not (lambda (s) (and (consp s) (eq (first s) 'special))) (rest d))
+                         when specs collect (cons 'declare specs))))
+             (values
+              (walk
+               `(block nil
+                  (let ((,init-var ,list-form))
+                    (when ,init-var
+                      (let ((,list-var ,init-var))
+                        (tagbody
+                          ,next-tag
+                          (let ((,var (car ,list-var)))
+                            ,@decls
+                            ,@exec)
+                          (setq ,list-var (cdr ,list-var))
+                          (unless (endp ,list-var) (go ,next-tag)))))
+                    (let ((,var nil))
+                      ,@special-decls
+                      (declare (ignorable ,var))
+                      ,result-form))))
+              t)))))
       (check-type
        (let ((place (second form)))
          (values `(check-type ,(if (symbolp place)
@@ -105,7 +147,15 @@
 (defun walk-source-form (form environment function)
   (labels ((visit (node env)
              (setf node (restore-native-place (restore-record-place (normalize-host-expression node))))
-             (let ((protected (protect-record-places node)))
+             (when (and *unit-macro-expanders*
+                        (consp node) (symbolp (first node))
+                        (not (special-operator-p (first node)))
+                        (not (source-local-function-p (first node) env)))
+               (let ((expander (cdr (assoc (first node) *unit-macro-expanders* :test #'eq))))
+                 (when expander
+                   (return-from visit
+                     (values (walk-source-form (funcall expander node env) env function) t)))))
+             (let ((protected (protect-record-places node env)))
                (when (and protected (not (equal protected node)))
                  (return-from visit (values (walk-source-form protected env function) t))))
              (multiple-value-bind (replacement stop) (funcall function node :eval env)
@@ -141,17 +191,21 @@
                                            `(setq ,(funcall function name :set env)
                                                   ,(walk-source-form value env function)))))) t))
                  ((and (consp replacement) (eq (first replacement) 'setf)
-                       (loop for (place value) on (rest replacement) by #'cddr
-                             thereis (and (consp place) (member (first place) '(slot-value aref svref sbit bit gethash)))))
+                       (loop for (place nil) on (rest replacement) by #'cddr
+                             for expanded = (expand-symbol-macro-place place env)
+                             thereis (and (consp expanded)
+                                          (member (first expanded) '(slot-value aref svref sbit bit gethash)))))
                   ;; Keep this standard place visible to the closing pass.
                   ;; Native SETF expansions often hide it in a CLOS primitive.
                   (values `(progn
                              ,@(loop for (place value) on (rest replacement) by #'cddr
+                                     for expanded = (expand-symbol-macro-place place env)
                                      collect
-                                     (if (and (consp place) (member (first place) '(slot-value aref svref sbit bit gethash)))
-                                         `(setf (,(first place)
+                                     (if (and (consp expanded)
+                                              (member (first expanded) '(slot-value aref svref sbit bit gethash)))
+                                         `(setf (,(first expanded)
                                                  ,@(mapcar (lambda (part) (walk-source-form part env function))
-                                                           (rest place)))
+                                                           (rest expanded)))
                                                 ,(walk-source-form value env function))
                                          (walk-source-form `(setf ,place ,value) env function)))) t))
                  ((and (consp replacement) (eq (first replacement) 'function)

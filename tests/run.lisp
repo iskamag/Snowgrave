@@ -18,6 +18,7 @@
     (configuration-contour-tests)
     (configuration-shared-helper-tests)
     (configuration-flow-and-key-tests)
+    (unit-macro-and-entry-key-tests)
     (configured-accessor-tests)
     (portable-source-tests)
     (declaim-and-destructuring-tests)

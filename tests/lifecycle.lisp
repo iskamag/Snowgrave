@@ -4,7 +4,7 @@
   ;; Reader errors used to escape before the two temporary namespaces entered
   ;; their UNWIND-PROTECT. Also check failure after indexing has begun.
   (dolist (case '(((:invalid-source) :source-unit)
-                  ((:forms ((defmacro invalid-entry () 7))) :definition)))
+                  ((:forms ((defstruct invalid-entry a))) :definition)))
     (let ((packages (list-all-packages)))
       (check-signals (snowgrave:snowgrave-error (second case))
         (snowgrave:close-source-unit (first case) :unit-name :failed-lifecycle

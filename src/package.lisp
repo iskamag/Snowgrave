@@ -2,6 +2,7 @@
   (:use #:common-lisp)
   (:export #:close-source-unit #:closed-unit #:closed-unit-p
            #:unit-function #:unit-source #:unit-metadata #:unit-report
+           #:unit-selector-names #:call-with-poisoned-selectors
            #:write-unit-source #:write-unit-metadata
            #:bind-entry
            #:snowgrave-error #:unsupported-definition #:unclosed-call

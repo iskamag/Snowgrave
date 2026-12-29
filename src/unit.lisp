@@ -21,6 +21,34 @@
   (or (cdr (assoc name (closed-unit-bindings unit) :test #'equal))
       (error "Not a public entry: ~S." name)))
 
+(defun unit-selector-names (unit)
+  "Return a fresh list of emitted source-core generic and slot selector names."
+  (let ((plan (closed-unit-plan unit)))
+    (remove-duplicates
+     (append (mapcar #'generic-plan-name (unit-plan-generics plan))
+             (mapcar #'slot-plan-name (unit-plan-slots plan)))
+     :test #'equal)))
+
+(defun call-with-poisoned-selectors (unit thunk)
+  "Run THUNK with every source-core generic and slot selector in UNIT poisoned.
+Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR-REACHED."
+  (let* ((names (unit-selector-names unit))
+         (originals (mapcar (lambda (name) (cons name (fdefinition name))) names)))
+    (unwind-protect
+         (progn
+           (dolist (name names)
+             (let ((selector name))
+               (setf (fdefinition selector)
+                     (lambda (&rest arguments)
+                       (declare (ignore arguments))
+                       (error 'snowgrave-error
+                              :feature :selector-reached
+                              :detail (format nil "Configured execution reached source-core selector ~S."
+                                              selector))))))
+           (funcall thunk))
+      (dolist (pair originals)
+        (setf (fdefinition (car pair)) (cdr pair))))))
+
 (defun compile-function (name source &optional (feature :compilation))
   (multiple-value-bind (function warnings failure) (compile name source)
     (declare (ignore warnings))
@@ -28,7 +56,9 @@
     function))
 
 (defun compile-definition (form)
-  (funcall (compile-function nil (list 'lambda nil form))))
+  (if (and (consp form) (eq (first form) 'declaim))
+      (dolist (spec (rest form)) (proclaim spec))
+      (funcall (compile-function nil (list 'lambda nil form)))))
 
 (defun make-unit-plan-from-build (build)
   ;; These are plain source descriptions, never open MOP objects. Keep enough
@@ -40,9 +70,15 @@
                            when (member (first form) '(defvar defparameter))
                              collect (closed-name build (second form)))
    :entries (loop for (name domains) in (getf (build-declaration build) :external-domains)
-                  collect (list name (mapcar (lambda (type) (rewrite-type build type :closed)) domains)))
+                  for def = (find-source-definition build 'defun name)
+                  for variable-arity-p = (and def
+                                              (nth-value 1 (entry-required-parameters name (third def))))
+                  collect (list name
+                                (mapcar (lambda (type) (rewrite-type build type :closed)) domains)
+                                variable-arity-p))
    :slots (build-slot-plans build)
    :accessor-functions (build-accessor-functions build)
+   :inline-functions (build-inline-functions build)
    :slow-paths (mapcar (lambda (name) (closed-name build name))
                        '(%record-invalid-slot %record-unbound
                          %record-typep %record-typep-slow %resolve-closed-type))
@@ -93,45 +129,47 @@
     (validate-declaim-targets build)))
 
 (defun compile-open-cohort (build)
-  (prepare-open-generics build)
-  (let* ((forms (mapcar (lambda (form) (open-definition build form)) (build-forms build)))
-         (literals (literal-definition build :open)))
-    (emit-open-record-helpers build)
-    (when literals (compile-definition literals))
-    (dolist (form forms) (when form (compile-definition form)))))
+  (let ((*unit-macro-expanders* (build-macro-expanders build)))
+    (prepare-open-generics build)
+    (let* ((forms (mapcar (lambda (form) (open-definition build form)) (build-forms build)))
+           (literals (literal-definition build :open)))
+      (emit-open-record-helpers build)
+      (when literals (compile-definition literals))
+      (dolist (form forms) (when form (compile-definition form))))))
 
 (defun generate-closed-source (build)
-  (prepare-records build)
-  (scan-usage build)
-  (emit-form build
-             `(define-condition ,(closed-name build '%program-error)
-                  (simple-condition program-error) ()))
-  ;; Emit owned DEFTYPE definitions before records (so DEFSTRUCT slot types can
-  ;; reference them), and owned DEFINE-CONDITION definitions after records (so
-  ;; condition slot types can reference closed DEFSTRUCT record classes).
-  (dolist (form (build-forms build))
-    (when (eq (first form) 'deftype)
-      (emit-form build (rewrite-type-definition build form :closed))))
-  (emit-records build)
-  (dolist (form (build-forms build))
-    (when (eq (first form) 'define-condition)
-      (emit-form build (rewrite-condition-definition build form :closed))))
-  (when (build-conditions build)
-    (emit-form build (condition-resolver-form build :closed)))
-  (when (usage-needs-metadata-p (build-usage build)) (emit-metadata build))
-  (when (and (usage-flag-p (build-usage build) 'typep) (has-owned-types-p build))
-    (emit-record-typep build))
-  (when (usage-flag-p (build-usage build) 'equalp) (emit-observations build))
-  (emit-declaims build)
-  (emit-generics build)
-  (emit-functions build)
-  (let ((literals (literal-definition build :closed))
-        (specials (loop for form in (build-forms build)
-                        when (member (first form) '(defvar defparameter))
-                        collect (closed-name build (second form)))))
-    (append (when specials (list (list 'declaim (cons 'special specials))))
-            (when literals (list literals))
-            (nreverse (build-generated build)))))
+  (let ((*unit-macro-expanders* (build-macro-expanders build)))
+    (prepare-records build)
+    (scan-usage build)
+    (emit-form build
+               `(define-condition ,(closed-name build '%program-error)
+                    (simple-condition program-error) ()))
+    ;; Emit owned DEFTYPE definitions before records (so DEFSTRUCT slot types can
+    ;; reference them), and owned DEFINE-CONDITION definitions after records (so
+    ;; condition slot types can reference closed DEFSTRUCT record classes).
+    (dolist (form (build-forms build))
+      (when (eq (first form) 'deftype)
+        (emit-form build (rewrite-type-definition build form :closed))))
+    (emit-records build)
+    (dolist (form (build-forms build))
+      (when (eq (first form) 'define-condition)
+        (emit-form build (rewrite-condition-definition build form :closed))))
+    (when (build-conditions build)
+      (emit-form build (condition-resolver-form build :closed)))
+    (when (usage-needs-metadata-p (build-usage build)) (emit-metadata build))
+    (when (and (usage-flag-p (build-usage build) 'typep) (has-owned-types-p build))
+      (emit-record-typep build))
+    (when (usage-flag-p (build-usage build) 'equalp) (emit-observations build))
+    (emit-declaims build)
+    (emit-generics build)
+    (emit-functions build)
+    (let ((literals (literal-definition build :closed))
+          (specials (loop for form in (build-forms build)
+                          when (member (first form) '(defvar defparameter))
+                          collect (closed-name build (second form)))))
+      (append (when specials (list (list 'declaim (cons 'special specials))))
+              (when literals (list literals))
+              (nreverse (build-generated build))))))
 
 (defun make-unit-metadata (build)
   (list :identity (build-identity build)
@@ -177,6 +215,7 @@ Source initialization runs once in each compilation namespace."
           (build-closed-literal-name build) (intern "%LITERALS" output))
     (unwind-protect
          (progn
+           (expand-owned-source build)
            (index-source build)
            (normalize-owned-source build)
            (validate-owned-cohort build)

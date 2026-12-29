@@ -160,6 +160,8 @@
            (types (method-argument-types build method))
            (declarations (method-argument-declarations abi types)))
       (setf (gethash key *method-source-cache*) name)
+      (when (member generic (build-inline-generics build) :test #'equal)
+        (pushnew name (build-inline-functions build) :test #'equal))
       (cond
         ((typep method 'closer-mop:standard-accessor-method)
          ;; Stock accessors are terminal field operations, not shared authored
@@ -224,6 +226,8 @@ zero-consing configured specialization of &KEY generics."
         (when (and next-methods (null next-expr))
           (return-from emitted-direct-method-function nil))
         (setf (gethash key *method-source-cache*) name)
+      (when (member generic (build-inline-generics build) :test #'equal)
+        (pushnew name (build-inline-functions build) :test #'equal))
         (multiple-value-bind (qualifiers lambda-list body) (method-parts source)
           (declare (ignore qualifiers))
           (multiple-value-bind (declarations executable) (body-parts body)
@@ -253,6 +257,8 @@ zero-consing configured specialization of &KEY generics."
                             node))))
                    (rewritten (rewrite-form build walked :closed)))
               (push `(defun ,name ,@(rest rewritten)) (build-direct-methods build))
+              (when (member generic (build-inline-generics build) :test #'equal)
+                (pushnew name (build-inline-functions build) :test #'equal))
               name)))))))
 
 (defun emit-direct-effective-source (build generic effective)

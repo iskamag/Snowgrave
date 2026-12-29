@@ -73,10 +73,13 @@ the suites, and `support/host.lisp` supplies test process and allocation adapter
 
 ## Supported fragment
 
-The source cohort contains ordinary `defclass`, `defgeneric`, `defmethod`,
-`defun`, `defvar`, `defparameter`, `defconstant`, and short-form
-`define-method-combination` forms. Source packages must already exist.
-Public entries have required parameters with declared domains.
+The source cohort contains ordinary `defclass`, `define-condition`, `deftype`,
+`defgeneric`, `defmethod`, `defun`, `defvar`, `defparameter`, `defconstant`,
+`declaim`, short-form `define-method-combination`, and compile-time `defmacro` /
+`progn` / `eval-when` forms (unit-local macros expand in isolation without
+mutating host macro bindings). Source packages must already exist.
+Public entries accept required, `&optional`, and `&key` parameters with one
+declared domain per required parameter.
 Classes use standard metaclasses, instance slots, and stock initialization.
 
 Method combinations may be standard or use an owned short-form definition.

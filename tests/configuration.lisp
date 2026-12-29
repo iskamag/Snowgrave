@@ -592,3 +592,209 @@
       (check-signals (snowgrave:snowgrave-error :configuration-role)
         (snowgrave:bind-entry unit (find-symbol "SUM-ITEMS" package) (list bad) :roles roles)
         "Non-component vector was accepted as a component-vector role"))))
+
+(defun unit-macro-and-entry-key-tests ()
+  ;; 1. Unit-local DEFMACRO (without loading into host!), top-level PROGN/EVAL-WHEN,
+  ;;    top-level macro expansion, compile-time DEFCONSTANT visibility,
+  ;;    WITH-ACCESSORS/WITH-SLOTS + INCF/SETF, &OPTIONAL/&KEY public entries,
+  ;;    public selector poisoning, and 0-byte u64 accessors.
+  (let* ((number (incf *fixture-sequence*))
+         (package (make-package (format nil "SNOWGRAVE.CORE.FIXTURE.~D" number) :use '("COMMON-LISP")))
+         (forms
+           (fixture-read package
+             "((defconstant +base-scale+ 4)
+               (defmacro with-doubled ((var expr) &body body)
+                 `(let ((,var (* 2 ,expr))) ,@body))
+               (defmacro define-counter-ops (class-name prefix names)
+                 `(progn
+                    ,@(loop for name in names for idx from 0
+                            collect `(defconstant ,(intern (format nil \"+~A-~A+\" prefix name) (symbol-package class-name)) ,idx))
+                    ,@(loop for name in names for idx from 0
+                            collect `(defun ,(intern (format nil \"~A-~A\" prefix name) (symbol-package class-name)) (obj)
+                                       (declare (type ,class-name obj))
+                                       (aref (the (simple-array (unsigned-byte 64) (,+base-scale+)) (box-stats obj)) ,idx)))))
+               (eval-when (:compile-toplevel)
+                 (defconstant +compile-only-bias+ 2))
+               (eval-when (:compile-toplevel :load-toplevel :execute)
+                 (defmacro bump-twice (place)
+                   `(progn (incf ,place) (incf ,place)))
+                 (defmacro add-compile-bias (x)
+                   `(+ ,x ,+compile-only-bias+)))
+               (defclass box ()
+                 ((count :type fixnum :initarg :count :initform 0 :accessor box-count)
+                  (word :type (unsigned-byte 64) :initarg :word :initform 0 :accessor box-word)
+                  (stats :type (simple-array (unsigned-byte 64) (4)) :initarg :stats :reader box-stats)))
+               (define-counter-ops box stat (hits misses))
+               (defun make-box ()
+                 (make-instance 'box :count 1 :word 10
+                                :stats (make-array 4 :element-type '(unsigned-byte 64) :initial-contents '(11 22 0 0))))
+               (defun run-key-entry (b &optional (step 1) &key (mode :inc) (delta 3))
+                 (declare (type box b) (type fixnum step delta))
+                 (with-accessors ((c box-count) (w box-word)) b
+                   (with-slots (count) b
+                     (ecase mode
+                       (:inc
+                        (with-doubled (d (+ step delta))
+                          (incf c d)
+                          (bump-twice count)
+                          (setf w (logand #xffffffffffffffff (+ w (the (unsigned-byte 64) d))))))
+                       (:read-stats
+                        (+ (stat-hits b) (stat-misses b) (macrolet ((extra () 7)) (extra)))))))
+                 (values (box-count b) (box-word b) (+ (stat-hits b) (stat-misses b))))
+               (defun shadow-macro-entry (b)
+                 (let ((macrolet 5))
+                   (macrolet ((with-doubled ((var expr) &body body)
+                                `(let ((,var (+ 100 ,expr))) ,@body)))
+                     (+ (add-compile-bias macrolet)
+                        (with-doubled (v (box-count b)) v)))))
+               (defun u64-loop-entry (b n &key (stride 1))
+                 (declare (type box b) (type fixnum n stride) (optimize (speed 3) (safety 1)))
+                 (with-accessors ((w box-word)) b
+                   (dotimes (i n)
+                     (setf w (logand #xffffffffffffffff (+ (the (unsigned-byte 64) w) (the (unsigned-byte 64) stride)))))
+                   w))
+               (defun failing-entry (b)
+                 (error \"boom ~D\" (box-count b)))
+               (defgeneric visit-item (item))
+               (defmethod visit-item ((item box)) (box-count item))
+               (defun empty-dolist-entry (items)
+                 (let ((sum 0))
+                   (dolist (item items sum)
+                     (incf sum (visit-item item))))))"))
+         (unit (snowgrave:close-source-unit
+                (list :forms forms)
+                :unit-name (list :core :unit-macros-and-keys number)
+                :closed-classes (fixture-read package "(box)")
+                :universe (fixture-read package "(box)")
+                :closed-generics (fixture-read package "(box-count (setf box-count) box-word (setf box-word) box-stats visit-item)")
+                :entries (fixture-read package "(make-box run-key-entry shadow-macro-entry u64-loop-entry failing-entry empty-dolist-entry)")
+                :external-domains (fixture-read package
+                                    "((make-box ()) (run-key-entry (box)) (shadow-macro-entry (box))
+                                      (u64-loop-entry (box fixnum)) (failing-entry (box)) (empty-dolist-entry (list)))"))))
+    (flet ((sym (name) (find-symbol name package)))
+      ;; Unit-local DEFMACRO must never pollute host global macro-function table.
+      (check (null (macro-function (sym "WITH-DOUBLED")))
+             "Unit-local DEFMACRO leaked into host macro-function")
+      (check (null (macro-function (sym "DEFINE-COUNTER-OPS")))
+             "Top-level unit DEFMACRO leaked into host macro-function")
+      (check (plusp (length (snowgrave:unit-selector-names unit)))
+             "UNIT-SELECTOR-NAMES returned empty list")
+      (let* ((box (funcall (snowgrave:unit-function unit (sym "MAKE-BOX"))))
+             (b-inc (snowgrave:bind-entry unit (sym "RUN-KEY-ENTRY") (list box 2 :mode :inc :delta 5)))
+             (b-def (snowgrave:bind-entry unit (sym "RUN-KEY-ENTRY") (list box)))
+             (b-stats (snowgrave:bind-entry unit (sym "RUN-KEY-ENTRY") (list box 0 :mode :read-stats)))
+             (b-shd (snowgrave:bind-entry unit (sym "SHADOW-MACRO-ENTRY") (list box)))
+             (b-u64 (snowgrave:bind-entry unit (sym "U64-LOOP-ENTRY") (list box 1000 :stride 3)))
+             (b-fail (snowgrave:bind-entry unit (sym "FAILING-ENTRY") (list box)))
+             (b-empty (snowgrave:bind-entry unit (sym "EMPTY-DOLIST-ENTRY") (list nil))))
+        ;; Unconfigured unit-function call inside poisoned selectors MUST signal :SELECTOR-REACHED.
+        (check-signals (snowgrave:snowgrave-error :selector-reached)
+          (snowgrave:call-with-poisoned-selectors
+           unit (lambda () (funcall (snowgrave:unit-function unit (sym "RUN-KEY-ENTRY")) box)))
+          "Unconfigured call did not trip CALL-WITH-POISONED-SELECTORS")
+        ;; Configured calls inside poisoned selectors succeed with 0 selector calls.
+        (snowgrave:call-with-poisoned-selectors
+         unit
+         (lambda ()
+           ;; Initial count=1, word=10. step=2 delta=5 -> d=14 -> count=1+14+2=17, word=24, stats=33.
+           (check (equal '(17 24 33) (multiple-value-list (funcall b-inc)))
+                  "Configured &KEY entry + WITH-ACCESSORS/WITH-SLOTS + unit DEFMACRO failed")
+           ;; Default step=1 delta=3 -> d=8 -> count=17+8+2=27, word=32.
+           (check (equal '(27 32 33) (multiple-value-list (funcall b-def)))
+                  "Configured &OPTIONAL/&KEY defaults failed")
+           (check (equal '(27 32 33) (multiple-value-list (funcall b-stats)))
+                  "Top-level macro generated readers + MACROLET failed")
+           (check (= 134 (funcall b-shd))
+                  "Lexical MACROLET / LET ((MACROLET 5)) / compile-only DEFCONSTANT failed")
+           (check (= 3032 (funcall b-u64))
+                  "Configured u64 WITH-ACCESSORS loop returned wrong result")
+           (check (= 0 (funcall b-empty))
+                  "Empty-list DOLIST folding failed")))
+        ;; Verify 0-byte allocation on warmed u64 accessor loop under poisoned selectors (SBCL).
+        #+sbcl
+        (snowgrave:call-with-poisoned-selectors
+         unit
+         (lambda ()
+           (dotimes (i 5) (funcall b-u64))
+           (let ((before (test-bytes-consed)))
+             (dotimes (i 100) (funcall b-u64))
+             (let ((bytes (- (test-bytes-consed) before)))
+               (check (zerop bytes)
+                      "Configured u64 WITH-ACCESSORS &KEY entry allocated ~D bytes" bytes)))))
+        ;; Selectors must be restored even when thunk signals an error mid-run.
+        (let ((before-fns (mapcar #'fdefinition (snowgrave:unit-selector-names unit))))
+          (check-signals (error)
+            (snowgrave:call-with-poisoned-selectors unit (lambda () (funcall b-fail)))
+            "Failing entry did not signal")
+          (check (every #'eq before-fns (mapcar #'fdefinition (snowgrave:unit-selector-names unit)))
+                 "CALL-WITH-POISONED-SELECTORS failed to restore selectors after error"))
+        ;; Soundness checks for &KEY entry validation.
+        (check-signals (snowgrave:snowgrave-error :configuration-arity)
+          (snowgrave:bind-entry unit (sym "RUN-KEY-ENTRY") (list box 1 :bogus 9))
+          "Unknown keyword on &KEY public entry was not rejected")
+        (check-signals (snowgrave:snowgrave-error :configuration-arguments)
+          (snowgrave:bind-entry unit (sym "RUN-KEY-ENTRY") nil)
+          "Missing required argument on &KEY public entry was not rejected"))))
+  ;; 2. Authored (DECLAIM (INLINE ...)) (including recursion guard), closed
+  ;;    DEFCONSTANT u64 folding, multi-instance sealed-role proven-bound typed
+  ;;    array slots, and auto-inlined unboxed u64 generic methods: 0 host bytes
+  ;;    even when bit 63 is set (#xF000000000000005).
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :u64-inline-const-role
+       "((defconstant +u64-all-ones+ #xffffffffffffffff)
+         (declaim (inline high-bits-mask rec-countdown))
+         (defun high-bits-mask (lo)
+           (declare (type (integer 0 63) lo))
+           (the (unsigned-byte 64)
+                (logandc2 +u64-all-ones+ (the (unsigned-byte 64) (1- (the (unsigned-byte 64) (ash 1 lo)))))))
+         (defun rec-countdown (n acc)
+           (declare (type fixnum n acc))
+           (if (<= n 0) acc (rec-countdown (1- n) (+ acc n))))
+         (defclass word-bank ()
+           ((words :type (simple-array (unsigned-byte 64) (*)) :initarg :words :reader bank-words)))
+         (defclass bank-pair ()
+           ((left :initarg :left :reader pair-left)
+            (right :initarg :right :reader pair-right)))
+         (defgeneric bank-word (bank idx))
+         (defmethod bank-word ((bank word-bank) idx)
+           (declare (type fixnum idx))
+           (aref (bank-words bank) idx))
+         (defun mk ()
+           (let ((a (make-array 4 :element-type '(unsigned-byte 64) :initial-element #xf000000000000005))
+                 (b (make-array 4 :element-type '(unsigned-byte 64) :initial-element #x8000000000000003)))
+             (make-instance 'bank-pair
+                            :left (make-instance 'word-bank :words a)
+                            :right (make-instance 'word-bank :words b))))
+         (defun scan-pair (p shift)
+           (declare (optimize (speed 3) (safety 1)) (type bank-pair p) (type (integer 0 63) shift))
+           (let ((hits 0))
+             (declare (type fixnum hits))
+             (dotimes (i 4)
+               (let* ((wl (bank-word (pair-left p) i))
+                      (wr (bank-word (pair-right p) i))
+                      (m (high-bits-mask shift)))
+                 (declare (type (unsigned-byte 64) wl wr m))
+                 (when (plusp (logand wl m)) (incf hits))
+                 (when (plusp (logand wr m)) (incf hits))))
+             (+ hits (rec-countdown 4 0)))))"
+       "(mk scan-pair)"
+       "((mk ()) (scan-pair (bank-pair fixnum)))"
+       "(bank-words pair-left pair-right bank-word)")
+    (let* ((pair (funcall (snowgrave:unit-function unit (find-symbol "MK" package))))
+           (roles (fixture-read package "((bank-pair (left right)))"))
+           (bound (snowgrave:bind-entry unit (find-symbol "SCAN-PAIR" package) (list pair 60) :roles roles)))
+      (snowgrave:call-with-poisoned-selectors
+       unit
+       (lambda ()
+         ;; 4 hits from left (#xF000...) + 4 hits from right (#x8000...) + rec-countdown(4)=10 -> 18.
+         (check (= 18 (funcall bound))
+                "Configured u64 inline + DEFCONSTANT + multi-instance role returned wrong result")
+         #+sbcl
+         (progn
+           (dotimes (i 5) (funcall bound))
+           (let ((before (test-bytes-consed)))
+             (dotimes (i 1000) (funcall bound))
+             (let ((bytes (- (test-bytes-consed) before)))
+               (check (zerop bytes)
+                      "Configured u64 inline + DEFCONSTANT + multi-instance role allocated ~D bytes" bytes)))))))))

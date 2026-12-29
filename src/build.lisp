@@ -5,7 +5,9 @@
   identity declaration forms open-package output-package
   classes conditions condition-accessors types
   functions generics globals constants method-sources layouts
+  (macros nil) (macro-expanders nil) (macro-constants nil)
   (generic-plans nil) (slot-plans nil) (accessor-functions nil)
+  (inline-functions nil) (inline-generics nil)
   (direct-methods nil)
   (generated nil) (sequence 0)
   (open-names (make-hash-table :test #'equal))

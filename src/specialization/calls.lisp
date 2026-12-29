@@ -4,23 +4,64 @@
 
 (defvar *direct-forward-args* nil)
 (defvar *direct-forward-facts* nil)
+(defvar *inlining-stack* nil)
+(defvar *specialize-depth* 0)
+
+(defun unboxed-return-type-p (type)
+  "True when TYPE is a non-fixnum machine scalar that boxes across an out-of-line DEFUN return."
+  (and type (not (eq type t)) (not (subtypep type nil))
+       (not (subtypep type 'fixnum))
+       (or (subtypep type '(unsigned-byte 64))
+           (subtypep type '(signed-byte 64))
+           (subtypep type 'double-float)
+           (subtypep type 'single-float))))
+
+(defun form-node-count (form &optional (limit 250))
+  "Count cons nodes in FORM, stopping as soon as the count exceeds LIMIT."
+  (let ((count 0))
+    (labels ((walk (node)
+               (when (and (consp node) (<= count limit))
+                 (incf count)
+                 (unless (member (first node) '(quote load-time-value))
+                   (walk (first node))
+                   (walk (rest node))))))
+      (walk form))
+    count))
+
+(defun array-element-type-from-type (type)
+  "Extract the concrete element type from a declared array/bit-vector type specifier, or NIL."
+  (cond
+    ((member type '(simple-bit-vector bit-vector)) 'bit)
+    ((and (consp type) (member (first type) '(simple-bit-vector bit-vector))) 'bit)
+    ((and (consp type) (member (first type) '(simple-array array)) (consp (rest type)))
+     (let ((elem (second type)))
+       (when (and elem (not (eq elem '*)) (not (eq elem t)))
+         elem)))
+    (t nil)))
 
 (defun specialize-owned-call (configuration name arguments facts)
   (when (some (lambda (fact) (let ((callable (fact-callable fact)))
                                (and callable (not (function-name-p callable))))) facts)
     (unsupported :configuration-indirect-call "A lexical closure needs explicit capture conversion before crossing an owned helper."))
-  (when (member name (unit-plan-accessor-functions (configuration-plan configuration)))
-    ;; Expose the selected field operation to its caller so the host can keep
-    ;; numeric values unboxed across reads, arithmetic and stores. Only stock
-    ;; accessor leaves expand; ordinary helpers keep their shared call graph.
-    (let ((definition (configuration-function-source configuration name)))
-      (return-from specialize-owned-call
-        (specialize-lambda-call configuration (cddr definition) arguments facts
-                                (make-lexical-facts) name))))
+  (let ((plan (configuration-plan configuration)))
+    (when (or (member name (unit-plan-accessor-functions plan) :test #'equal)
+              (and (> *specialize-depth* 0)
+                   (member name (unit-plan-inline-functions plan) :test #'equal)
+                   (not (member name *inlining-stack* :test #'equal))))
+      ;; Expand stock accessors and authored (DECLAIM (INLINE ...)) helpers at
+      ;; the call site so numeric/u64 values stay unboxed and facts flow across.
+      (let ((definition (configuration-function-source configuration name)))
+        (when definition
+          (return-from specialize-owned-call
+            (let ((*inlining-stack* (cons name *inlining-stack*)))
+              (specialize-lambda-call configuration (cddr definition) arguments facts
+                                      (make-lexical-facts)
+                                      (if (consp name) (second name) name))))))))
   (let* ((key (list name (mapcar (lambda (fact) (fact-key configuration fact)) facts)))
          (table (configuration-specializations configuration))
          (existing (gethash key table)))
     (when existing
+      (setf (specialization-referenced existing) t)
       (return-from specialize-owned-call
         (values (cons (specialization-name existing) arguments)
                 (or (specialization-fact existing) (make-fact)))))
@@ -40,21 +81,36 @@
       (setf (gethash key table) item)
       (multiple-value-bind (body fact)
           (let ((*direct-forward-args* parameters)
-                (*direct-forward-facts* facts))
+                (*direct-forward-facts* facts)
+                (*specialize-depth* (1+ *specialize-depth*)))
             (specialize-lambda-call configuration (cddr definition) parameters facts (make-lexical-facts)
                                     (if (consp name) (second name) name)))
         (when (and (fact-callable fact) (not (function-name-p (fact-callable fact))))
           (unsupported :configuration-indirect-call "An escaping lexical closure needs explicit capture conversion."))
-        (setf (specialization-fact item) fact
-              (specialization-source item)
-              `(defun ,target ,parameters
-                 ,@(let ((types (loop for parameter in parameters for value in facts
-                                      unless (member (fact-type value) '(t nil))
-                                        collect `(type ,(fact-type value) ,parameter))))
-                     (when types (list (cons 'declare types))))
-                 ,body))
-        (push item (configuration-emitted configuration))
-        (values (cons target arguments) fact)))))
+        (let ((types (loop for parameter in parameters for value in facts
+                           unless (member (fact-type value) '(t nil))
+                             collect `(type ,(fact-type value) ,parameter))))
+          ;; Small, non-recursive helpers returning an unboxed 64-bit integer or
+          ;; float would box on every out-of-line return; expand them inline.
+          (when (and (> *specialize-depth* 0)
+                     (not (specialization-referenced item))
+                     (unboxed-return-type-p (fact-type fact))
+                     (<= (form-node-count body 250) 250))
+            (remhash key table)
+            (return-from specialize-owned-call
+              (values `(let ,(mapcar #'list parameters arguments)
+                         ,@(when (or parameters types)
+                             (list `(declare ,@(when parameters `((ignorable ,@parameters)))
+                                             ,@types)))
+                         ,body)
+                      fact)))
+          (setf (specialization-fact item) fact
+                (specialization-source item)
+                `(defun ,target ,parameters
+                   ,@(when types (list (cons 'declare types)))
+                   ,body))
+          (push item (configuration-emitted configuration))
+          (values (cons target arguments) fact))))))
 
 (defun configured-axis-indices (axis type)
   (let ((excluded nil) (result nil))
@@ -141,20 +197,29 @@
     (when (member (slot-plan-operation plan) '(:write :unbind))
       (record-configuration-mutation configuration (slot-case-field row) (nth object-index facts)))
     (let* ((receiver (nth object-index facts))
-           (body (configured-slot-body configuration plan row (fact-value receiver) (fact-known receiver)))
+           (bound-proven-p
+             (and (slot-case-never-unbound-p row)
+                  (or (and (fact-known receiver)
+                           (funcall (slot-case-predicate row) (fact-value receiver))
+                           (logbitp (slot-case-index row)
+                                    (funcall (slot-case-bound-accessor row)
+                                             (fact-value receiver))))
+                      (and (fact-role-values receiver)
+                           (every (lambda (inst)
+                                    (and (funcall (slot-case-predicate row) inst)
+                                         (logbitp (slot-case-index row)
+                                                  (funcall (slot-case-bound-accessor row) inst))))
+                                  (fact-role-values receiver))))))
+           (body (configured-slot-body configuration plan row (fact-value receiver) (fact-known receiver)
+                                       bound-proven-p))
            (roles (gethash (slot-case-field row) (configuration-fields configuration)))
            (values (remove-duplicates (loop for row in roles append (copy-list (cdr row)))))
            (result (case (slot-plan-operation plan)
                      (:read (cond ((null roles)
                                    (let ((type (cond ((not (eq (slot-case-value-type row) t))
                                                       (slot-case-value-type row))
-                                                     ((and (slot-case-never-unbound-p row)
-                                                           (not (eq (slot-case-declared-type row) t))
-                                                           (fact-known receiver)
-                                                           (funcall (slot-case-predicate row) (fact-value receiver))
-                                                           (logbitp (slot-case-index row)
-                                                                    (funcall (slot-case-bound-accessor row)
-                                                                             (fact-value receiver))))
+                                                     ((and bound-proven-p
+                                                           (not (eq (slot-case-declared-type row) t)))
                                                       (slot-case-declared-type row))
                                                      (t t))))
                                      (make-fact :type type)))
@@ -165,7 +230,8 @@
                                                    (mapcar (lambda (value)
                                                              (if (null value) 'null (class-name (class-of value))))
                                                            values))))
-                                       (make-fact :type (if (null (rest types)) (first types) (cons 'or types)))))))
+                                       (make-fact :type (if (null (rest types)) (first types) (cons 'or types))
+                                                  :role-values values)))))
                      (:write (first facts))
                      (:unbind (nth object-index facts))
                      (otherwise (make-fact :type 'boolean)))))
@@ -234,6 +300,16 @@
                     (subtypep `(and ,arg-type ,cl-pred) nil))
                (return-from specialize-native-call
                  (values `(progn ,@arguments nil) (literal-fact nil)))))))
+    (when (and (eq name 'symbol-value) (= (length facts) 1) (fact-known (first facts)))
+      (let ((sym (fact-value (first facts))))
+        (when (and (symbolp sym) (constantp sym) (boundp sym))
+          (let ((val (symbol-value sym)))
+            (return-from specialize-native-call
+              (values (cond ((or (numberp val) (characterp val) (keywordp val) (member val '(t nil)))
+                             val)
+                            ((symbolp val) `',val)
+                            (t (configured-value configuration val)))
+                      (literal-fact val)))))))
     (when (and (member name '(svref aref)) (= (length facts) 2)
                (fact-known (first facts)) (simple-vector-p (fact-value (first facts))))
       (let ((elem-types (gethash (fact-value (first facts))
@@ -262,6 +338,10 @@
                   ((and (member name '(eq eql not null)) (every #'fact-known facts))
                    (literal-fact (apply (fdefinition name) (mapcar #'fact-value facts))))
                   ((member name '(eq eql not null typep)) (make-fact :type 'boolean))
+                  ((member name '(sbit bit)) (make-fact :type 'bit))
+                  ((and (eq name 'aref) (consp facts))
+                   (let ((elem (array-element-type-from-type (fact-type (first facts)))))
+                     (if elem (make-fact :type elem) (make-fact))))
                   (t (make-fact))))))
 
 (defun specialize-known-call (configuration name arguments facts environment)

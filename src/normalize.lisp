@@ -1,16 +1,111 @@
 (in-package #:snowgrave)
 
+(defun strip-expanded-macrolets (form)
+  "Drop already-expanded MACROLET and SYMBOL-MACROLET headers in expression positions,
+preserving declarations via LOCALLY without touching binding/declaration syntax."
+  (labels ((strip-body (forms)
+             (multiple-value-bind (prefix executable) (body-parts forms)
+               (append prefix (mapcar #'strip executable))))
+           (strip-lambda-list (ll)
+             (let ((mode :required))
+               (mapcar (lambda (item)
+                         (cond ((member item lambda-list-keywords) (setf mode item) item)
+                               ((and (member mode '(&optional &key &aux))
+                                     (consp item) (consp (rest item)))
+                                (list* (first item) (strip (second item)) (cddr item)))
+                               (t item)))
+                       ll)))
+           (strip (node)
+             (when (atom node) (return-from strip node))
+             (case (first node)
+               ((quote go declare load-time-value) node)
+               ((macrolet symbol-macrolet)
+                `(locally ,@(strip-body (cddr node))))
+               (function
+                (if (and (consp (second node)) (eq (first (second node)) 'lambda))
+                    `(function (lambda ,(strip-lambda-list (second (second node)))
+                                 ,@(strip-body (cddr (second node)))))
+                    node))
+               (lambda
+                `(lambda ,(strip-lambda-list (second node)) ,@(strip-body (cddr node))))
+               ((let let*)
+                `(,(first node)
+                  ,(mapcar (lambda (b)
+                             (if (consp b)
+                                 (if (consp (rest b)) (list (first b) (strip (second b))) b)
+                                 b))
+                           (second node))
+                  ,@(strip-body (cddr node))))
+               ((flet labels)
+                `(,(first node)
+                  ,(mapcar (lambda (fn)
+                             `(,(first fn) ,(strip-lambda-list (second fn))
+                               ,@(strip-body (cddr fn))))
+                           (second node))
+                  ,@(strip-body (cddr node))))
+               (locally
+                `(locally ,@(strip-body (rest node))))
+               (block
+                `(block ,(second node) ,@(mapcar #'strip (cddr node))))
+               (return-from
+                `(return-from ,(second node) ,@(mapcar #'strip (cddr node))))
+               (tagbody
+                `(tagbody ,@(mapcar (lambda (item) (if (atom item) item (strip item))) (rest node))))
+               (the
+                `(the ,(second node) ,(strip (third node))))
+               (setq
+                `(setq ,@(loop for (var val) on (rest node) by #'cddr
+                               append (list var (strip val)))))
+               (setf
+                `(setf ,@(loop for (place val) on (rest node) by #'cddr
+                               append (list (if (consp place)
+                                                (cons (first place) (mapcar #'strip (rest place)))
+                                                place)
+                                            (strip val)))))
+               (multiple-value-bind
+                `(multiple-value-bind ,(second node) ,(strip (third node))
+                   ,@(strip-body (cdddr node))))
+               ((handler-bind restart-bind)
+                `(,(first node)
+                  ,(loop for (name val . opts) in (second node)
+                         collect `(,name ,(strip val)
+                                         ,@(loop for (k v) on opts by #'cddr append (list k (strip v)))))
+                  ,@(strip-body (cddr node))))
+               (handler-case
+                `(handler-case ,(strip (second node))
+                   ,@(loop for (type ll . forms) in (cddr node)
+                           collect `(,type ,(strip-lambda-list ll) ,@(strip-body forms)))))
+               (restart-case
+                `(restart-case ,(strip (second node))
+                   ,@(loop for (name ll . forms) in (cddr node)
+                           collect (let ((opts nil))
+                                     (loop while (keywordp (first forms))
+                                           do (push (pop forms) opts) (push (strip (pop forms)) opts))
+                                     `(,name ,(strip-lambda-list ll) ,@(nreverse opts) ,@(strip-body forms))))))
+               (check-type
+                `(check-type ,(if (symbolp (second node)) (second node) (strip (second node)))
+                             ,(third node) ,@(cdddr node)))
+               (assert
+                `(assert ,(strip (second node))
+                         ,(mapcar #'strip (third node))
+                         ,@(mapcar #'strip (cdddr node))))
+               (otherwise
+                (cons (if (consp (first node)) (strip (first node)) (first node))
+                      (mapcar #'strip (rest node)))))))
+    (strip form)))
+
 ;; Snapshot host macroexpansion before either namespace is constructed.
 ;; Both compilations then consume the same expanded source and literal graph.
 (defun normalize-source-expression (form environment)
-  (walk-source-form
-   form environment
-   (lambda (node context lexical)
-     (declare (ignore lexical))
-     (if (and (eq context :eval) (consp node) (eq (first node) 'quote))
-         ;; Literal identity is independent of the shape of its source use.
-         (values node t)
-         node))))
+  (strip-expanded-macrolets
+   (walk-source-form
+    form environment
+    (lambda (node context lexical)
+      (declare (ignore lexical))
+      (if (and (eq context :eval) (consp node) (eq (first node) 'quote))
+          ;; Literal identity is independent of the shape of its source use.
+          (values node t)
+          node)))))
 
 (defun normalize-source-lambda (name lambda-list body environment)
   (multiple-value-bind (prefix executable) (body-parts body)
@@ -70,7 +165,8 @@
 
 (defun normalize-owned-source (build)
   "Freeze owned bodies and initializers once, preserving names and literals."
-  (let ((environment
+  (let ((*unit-macro-expanders* (build-macro-expanders build))
+        (environment
           (cl-environments:augment-environment
            nil :function (remove-duplicates (append (build-functions build)
                                                     (build-generics build)

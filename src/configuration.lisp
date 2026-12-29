@@ -110,9 +110,15 @@
     configuration))
 
 (defun check-configuration-arguments (unit entry arguments)
-  (let ((domains (second (assoc entry (unit-plan-entries (closed-unit-plan unit)) :test #'equal))))
-    (unless (= (length domains) (length arguments))
-      (unsupported :configuration-arguments "Entry ~S expects ~D arguments." entry (length domains)))
+  (let* ((row (assoc entry (unit-plan-entries (closed-unit-plan unit)) :test #'equal))
+         (domains (second row))
+         (variable-arity-p (third row)))
+    (unless (if variable-arity-p
+                (>= (length arguments) (length domains))
+                (= (length domains) (length arguments)))
+      (unsupported :configuration-arguments
+                   "Entry ~S expects ~:[~D~;at least ~D~] arguments."
+                   entry variable-arity-p (length domains)))
     (loop for argument in arguments for domain in domains
           unless (typep argument domain)
             do (unsupported :configuration-arguments "Argument for ~S does not satisfy ~S." entry domain))))
@@ -163,7 +169,7 @@
                                      (t `(typep ,value-sym ',type))))))
     (if (null (rest checks)) (first checks) `(or ,@checks))))
 
-(defun configured-slot-body (configuration plan row &optional receiver knownp)
+(defun configured-slot-body (configuration plan row &optional receiver knownp bound-proven-p)
   (let* ((field (slot-case-field row)) (body (slot-case-body row))
          (object (slot-plan-object plan)) (value (slot-plan-value plan))
          (roles (gethash field (configuration-fields configuration)))
@@ -172,11 +178,16 @@
     (if (null roles)
         (let* ((rows (gethash field (configuration-write-fields configuration)))
                (seals (if knownp (remove-if-not (lambda (row) (eq (car row) receiver)) rows) rows)))
-          (if (and seals (member (slot-plan-operation plan) '(:write :unbind)))
-              `(progn ,(configuration-role-guard configuration seals object
-                         :operation (slot-plan-operation plan) :value value :require-owner nil)
-                      ,body)
-              body))
+          (cond ((and seals (member (slot-plan-operation plan) '(:write :unbind)))
+                 `(progn ,(configuration-role-guard configuration seals object
+                            :operation (slot-plan-operation plan) :value value :require-owner nil)
+                         ,body))
+                ((and bound-proven-p (eq (slot-plan-operation plan) :read))
+                 (let ((declared (slot-case-declared-type row)))
+                   (if (eq declared t)
+                       `(,field ,object)
+                       `(the ,declared (,field ,object)))))
+                (t body)))
         (ecase (slot-plan-operation plan)
           (:read (if (= (length values) 1)
                      `(progn ,(configuration-role-guard configuration roles object)

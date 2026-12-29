@@ -3,6 +3,9 @@
 (defmethod normalize-host-declaration ((name (eql 'sb-c::no-debug)) declaration)
   (declare (ignore name declaration)) nil)
 
+(defmethod normalize-host-declaration ((name (eql 'sb-pcl::%variable-rebinding)) declaration)
+  (declare (ignore name declaration)) nil)
+
 (defmethod normalize-host-operation ((operator (eql 'sb-kernel:unaligned-dx-cons)) form)
   (declare (ignore operator))
   ;; LOOP's temporary collection head. Its surrounding DYNAMIC-EXTENT
