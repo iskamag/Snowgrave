@@ -10,7 +10,7 @@
 (defstruct lambda-source form environment)
 
 (defstruct fact (type t) value known role-values callable (owned-callable nil :type boolean)
-           (mutable nil) (declared-type t) (refinement nil))
+           (mutable nil) (declared-type t) (refinement nil) (values-facts nil))
 
 (defstruct specialization name fact source (referenced nil :type boolean))
 
@@ -22,7 +22,8 @@
   (let ((copy (copy-fact fact)))
     (setf (fact-mutable copy) nil
           (fact-declared-type copy) t
-          (fact-refinement copy) nil)
+          (fact-refinement copy) nil
+          (fact-values-facts copy) nil)
     copy))
 
 (defun widen-linear-bindings (environment)
@@ -205,10 +206,28 @@
                 (t callable))
           (fact-owned-callable fact))))
 
+(defun fact-values-union (configuration left right)
+  (let ((lv (fact-values-facts left))
+        (rv (fact-values-facts right)))
+    (when (and lv rv)
+      (let* ((ll (if (eq lv :zero) nil lv))
+             (rl (if (eq rv :zero) nil rv))
+             (n (max (length ll) (length rl))))
+        (if (zerop n)
+            :zero
+            (loop for i below n
+                  for lf = (or (nth i ll) (literal-fact nil))
+                  for rf = (or (nth i rl) (literal-fact nil))
+                  collect (copy-immutable-fact (fact-union configuration lf rf))))))))
+
 (defun fact-union (configuration left right)
-  (if (equal (fact-key configuration left) (fact-key configuration right)) left
+  (if (and (equal (fact-key configuration left) (fact-key configuration right))
+           (null (fact-values-facts left))
+           (null (fact-values-facts right)))
+      left
       (make-fact :type (type-union (fact-type left) (fact-type right))
-                 :owned-callable (or (fact-owned-callable left) (fact-owned-callable right)))))
+                 :owned-callable (or (fact-owned-callable left) (fact-owned-callable right))
+                 :values-facts (fact-values-union configuration left right))))
 
 (defun audit-callable-transfer (configuration fact destination)
   ;; Lost type/value facts must not hide a reference to an unspecialized function.
@@ -271,7 +290,7 @@
                    (function
                     (when (and (consp (second node)) (eq (first (second node)) 'lambda))
                       (mark-all (second node))))
-                   ((lambda tagbody unwind-protect handler-case handler-bind restart-case restart-bind)
+                   ((lambda tagbody dotimes %dotimes unwind-protect handler-case handler-bind restart-case restart-bind)
                     (mark-all node))
                    (block
                     (if (source-return-p (second node) (cddr node))

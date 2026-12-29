@@ -146,6 +146,37 @@
       (assert
        (values `(assert ,(walk (second form))
                   ,(mapcar #'walk (third form)) ,@(mapcar #'walk (cdddr form))) t))
+      ((dotimes %dotimes)
+       ;; Preserve DOTIMES portably so configured specialization can statically
+       ;; unroll constant-bound loops (e.g. over sealed component vectors) while
+       ;; lowering runtime-bound loops without host-private macro expansions.
+       (let* ((taggedp (eq (first form) '%dotimes))
+              (bname (when taggedp (second form)))
+              (spec (if taggedp (third form) (second form)))
+              (body (if taggedp (cdddr form) (cddr form))))
+         (destructuring-bind (var count-form &optional (result-form nil result-supplied-p)) spec
+           (multiple-value-bind (decls exec) (body-parts body)
+             (let* ((specialp (some (lambda (d)
+                                      (and (consp d) (eq (first d) 'declare)
+                                           (some (lambda (s)
+                                                   (and (consp s) (eq (first s) 'special)
+                                                        (member var (rest s) :test #'eq)))
+                                                 (rest d))))
+                                    decls))
+                    (inner (if specialp environment
+                               (cl-environments:augment-environment environment :variable (list var))))
+                    (walked-count (walk count-form))
+                    (walked-body (mapcar (lambda (item)
+                                           (if (atom item) item
+                                               (walk-source-form item inner function)))
+                                         exec))
+                    (walked-result (when result-supplied-p
+                                     (walk-source-form result-form inner function)))
+                    (new-spec `(,var ,walked-count ,@(when result-supplied-p (list walked-result)))))
+               (values (if taggedp
+                           `(%dotimes ,bname ,new-spec ,@decls ,@walked-body)
+                           `(dotimes ,new-spec ,@decls ,@walked-body))
+                       t))))))
       (dolist
        ;; Normalize DOLIST with an immutable outer empty-list guard so configured
        ;; specialization folds (DOLIST (x NIL) ...) without walking the dead body.

@@ -181,19 +181,30 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
     (values `(setf ,@(nreverse pairs)) result)))
 
 (defun specialize-multiple-value-bind-form (configuration form environment)
-  ;; Let the host preserve the value count and NIL padding. Returned parameters
-  ;; start unknown; a sampled result must never become a type fact.
+  ;; Let the host preserve the value count and NIL padding. Propagate exact
+  ;; positional facts only when the producer explicitly yielded VALUES facts;
+  ;; arbitrary native/sampled results stay conservative unknown.
   (multiple-value-bind (value fact) (specialize-form configuration (third form) environment)
     (audit-callable-transfer configuration fact 'multiple-value-bind)
     (let* ((inner (copy-lexical-facts environment))
            (body-form (cons 'progn (nth-value 1 (body-parts (cdddr form)))))
            (assigned (assigned-source-variables body-form))
-           (nonlinear (nonlinear-unstable-variables configuration body-form (cdddr form))))
-      (dolist (name (second form))
-        (env-bind inner name
-                  (make-fact :mutable (cond ((member name nonlinear) :nonlinear)
-                                            ((member name assigned) :linear)
-                                            (t nil)))))
+           (nonlinear (nonlinear-unstable-variables configuration body-form (cdddr form)))
+           (vfacts (fact-values-facts fact)))
+      (loop for name in (second form)
+            for idx from 0
+            for pos-fact = (cond ((eq vfacts :zero) (literal-fact nil))
+                                 ((consp vfacts) (or (nth idx vfacts) (literal-fact nil)))
+                                 (t nil))
+            for specialp = (special-variable-p configuration name)
+            do (env-bind inner name
+                         (cond ((or specialp (member name nonlinear))
+                                (make-fact :mutable :nonlinear))
+                               ((member name assigned)
+                                (make-fact :type (if pos-fact (fact-type pos-fact) t)
+                                           :mutable :linear))
+                               (pos-fact (copy-immutable-fact pos-fact))
+                               (t (make-fact)))))
       (multiple-value-bind (body result) (specialize-body configuration (cdddr form) inner)
         (when (downward-closure-fact-p result)
           (unsupported :configuration-indirect-call
@@ -419,6 +430,14 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                        (dolist (sub (cdddr node)) (walk sub)))
                       ((the return-from)
                        (walk (third node)))
+                      ((dotimes %dotimes)
+                       (let* ((taggedp (eq head '%dotimes))
+                              (spec (if taggedp (third node) (second node)))
+                              (body (if taggedp (cdddr node) (cddr node))))
+                         (walk (second spec))
+                         (when (consp (cddr spec)) (walk (third spec)))
+                         (dolist (sub (nth-value 1 (body-parts body)))
+                           (unless (atom sub) (walk sub)))))
                       (block
                        (dolist (sub (cddr node)) (walk sub)))
                       (otherwise
@@ -533,6 +552,141 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                                                   assigned))))
                     (values `(if ,test ,yes ,no) (fact-union configuration left right)))))))))))))
 
+(defun specialize-dotimes-form (configuration form environment)
+  (let* ((taggedp (eq (first form) '%dotimes))
+         (bname (if taggedp (second form) nil))
+         (spec (if taggedp (third form) (second form)))
+         (body (if taggedp (cdddr form) (cddr form))))
+    (destructuring-bind (var count-form &optional (result-form nil result-supplied-p)) spec
+      (multiple-value-bind (decls exec) (body-parts body)
+        (multiple-value-bind (count-src count-fact)
+            (specialize-form configuration count-form environment)
+          (let* ((var-special-p (or (special-variable-p configuration var)
+                                    (not (null (member var (declared-special-variables decls) :test #'eq)))))
+                 (has-tags-p (some #'atom exec))
+                 (var-assigned-p (some (lambda (item)
+                                         (and (consp item)
+                                              (member var (assigned-source-variables item) :test #'eq)))
+                                       exec))
+                 (unroll-n (when (and (fact-known count-fact)
+                                      (integerp (fact-value count-fact)))
+                             (max 0 (fact-value count-fact))))
+                 (can-unroll-p (and unroll-n
+                                    (<= unroll-n 16)
+                                    (not var-special-p)
+                                    (not has-tags-p)
+                                    (not var-assigned-p)
+                                    (<= (* (max 1 unroll-n) (form-node-count exec 300)) 2000)))
+                 (cell (cons bname nil))
+                 (*block-return-facts* (cons cell *block-return-facts*)))
+            (cond
+              (can-unroll-p
+               (let ((steps nil)
+                     (diverged nil))
+                 (dotimes (k unroll-n)
+                   (let ((step-env (copy-lexical-facts environment)))
+                     (env-bind step-env var (literal-fact k))
+                     (multiple-value-bind (step-body step-fact)
+                         (specialize-body configuration (append decls exec) step-env)
+                       (declare (ignore step-fact))
+                       (env-sync-outer environment step-env
+                                       (assigned-source-variables (cons 'progn exec)))
+                       (push `(let ((,var ,k))
+                                (declare (ignorable ,var))
+                                ,@step-body)
+                             steps)
+                       (when (some (lambda (sub) (form-diverges-p sub step-env)) exec)
+                         (setf diverged t)
+                         (return)))))
+                 (let ((res-env (copy-lexical-facts environment)))
+                   (env-bind res-env var (literal-fact unroll-n))
+                   (multiple-value-bind (res-src res-fact)
+                       (cond (diverged (values nil (make-fact)))
+                             ((not result-supplied-p) (values nil (literal-fact nil)))
+                             (t (specialize-form configuration result-form res-env)))
+                     (let* ((returned (cdr cell))
+                            (final-fact
+                              (cond ((null returned) res-fact)
+                                    (diverged
+                                     (reduce (lambda (a b) (fact-union configuration a b))
+                                             (rest returned) :initial-value (first returned)))
+                                    (t (reduce (lambda (a b) (fact-union configuration a b))
+                                               returned :initial-value res-fact))))
+                            (body-forms
+                              (append (list count-src)
+                                      (nreverse steps)
+                                      (unless diverged
+                                        (list (if (not result-supplied-p)
+                                                  nil
+                                                  `(let ((,var ,unroll-n))
+                                                     (declare (ignorable ,var))
+                                                     ,res-src)))))))
+                       (values (if (or returned
+                                       (some (lambda (sub) (source-return-p bname sub)) exec)
+                                       (and result-supplied-p (source-return-p bname result-form)))
+                                   `(block ,bname ,@body-forms)
+                                   `(progn ,@body-forms))
+                               final-fact))))))
+              (t
+               (let* ((lim (gensym "LIMIT"))
+                      (loop-tag (gensym "LOOP"))
+                      (end-tag (gensym "END"))
+                      (loop-env (widen-linear-bindings environment))
+                      (special-decls
+                        (loop for d in decls
+                              for specs = (remove-if-not (lambda (s) (and (consp s) (eq (first s) 'special))) (rest d))
+                              when specs collect (cons 'declare specs))))
+                 (env-bind loop-env var
+                           (make-fact :type (if (and (not var-special-p)
+                                                     (subtypep (fact-type count-fact) 'fixnum))
+                                                'fixnum
+                                                'integer)
+                                      :mutable :nonlinear))
+                 (let* ((walked-body
+                          (if has-tags-p
+                              (let ((tag-env (copy-lexical-facts loop-env)))
+                                (append decls
+                                        (mapcar (lambda (item)
+                                                  (if (atom item)
+                                                      (progn (setf tag-env (copy-lexical-facts loop-env)) item)
+                                                      (specialize-form configuration item tag-env)))
+                                                exec)))
+                              (specialize-body configuration (append decls exec) loop-env)))
+                        (res-env (copy-lexical-facts loop-env)))
+                   (multiple-value-bind (res-src res-fact)
+                       (if result-supplied-p
+                           (specialize-form configuration result-form res-env)
+                           (values nil (literal-fact nil)))
+                     (let* ((returned (cdr cell))
+                            (final-fact
+                              (if (null returned)
+                                  res-fact
+                                  (reduce (lambda (a b) (fact-union configuration a b))
+                                          returned :initial-value res-fact))))
+                       (if (not taggedp)
+                           (values `(dotimes (,var ,count-src ,@(when result-supplied-p (list res-src)))
+                                      ,@walked-body)
+                                   final-fact)
+                           (multiple-value-bind (out-decls out-exec) (body-parts walked-body)
+                             (values `(block ,bname
+                                        (let ((,lim ,count-src)
+                                              (,var 0))
+                                          ,@out-decls
+                                          (declare (ignorable ,var))
+                                          (tagbody
+                                             ,loop-tag
+                                             (when (>= ,var ,lim) (go ,end-tag))
+                                             ,@out-exec
+                                             (setq ,var (1+ ,var))
+                                             (go ,loop-tag)
+                                             ,end-tag)
+                                          ,@(if (not result-supplied-p)
+                                                '(nil)
+                                                (if special-decls
+                                                    `((locally ,@special-decls ,res-src))
+                                                    `(,res-src)))))
+                                     final-fact)))))))))))))))
+
 (defun specialize-form (configuration form environment)
   (when (atom form)
     (return-from specialize-form
@@ -573,6 +727,7 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
     ((progn locally)
      (multiple-value-bind (body fact) (specialize-body configuration (rest form) environment)
        (values (cons (first form) body) fact)))
+    ((dotimes %dotimes) (specialize-dotimes-form configuration form environment))
     (block
      (let* ((bname (second form))
             (cell (cons bname nil))

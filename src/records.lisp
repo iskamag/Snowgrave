@@ -183,15 +183,95 @@
            (every #'native-component-p (rest type))))
         (t nil)))
 
+(defstruct record-init-method
+  qualifier specializer helper-name shape form)
+
+(defun contains-next-method-ref-p (form)
+  (cond ((atom form) nil)
+        ((eq (first form) 'quote) nil)
+        ((member (first form) '(call-next-method next-method-p)) t)
+        ((and (eq (first form) 'function)
+              (member (second form) '(call-next-method next-method-p)))
+         t)
+        (t (some #'contains-next-method-ref-p form))))
+
+(defun init-method-specializer (lambda-list)
+  (let ((first (first lambda-list)))
+    (if (consp first) (second first) t)))
+
 (defun validate-record-protocol (build)
-  ;; Stock construction is an explicit initial fragment. Authored protocol
-  ;; methods require the same MOP composition path as ordinary generics.
+  ;; Stock allocation/reinitialization/slot-miss protocols stay closed, while
+  ;; owned INITIALIZE-INSTANCE :BEFORE and :AFTER methods lower directly into
+  ;; closed record constructors in ANSI CL CPL order.
   (dolist (form (build-method-sources build))
-    (when (member (second form) '(make-instance allocate-instance initialize-instance
-                                 shared-initialize reinitialize-instance
-                                 slot-missing slot-unbound))
-      (unsupported :custom-record-protocol
-                   "The initial record implementation requires stock ~S behavior." (second form)))))
+    (let ((name (second form)))
+      (cond
+        ((eq name 'initialize-instance)
+         (multiple-value-bind (qualifiers lambda-list body) (method-parts form)
+           (let* ((shape (method-lambda-shape (ordinary-method-lambda-list lambda-list)))
+                  (spec (and (= (length (lambda-shape-required shape)) 1)
+                             (init-method-specializer lambda-list))))
+             (unless (and (member qualifiers '((:before) (:after)) :test #'equal)
+                          (= (length (lambda-shape-required shape)) 1)
+                          (null (lambda-shape-optional shape))
+                          (symbolp spec)
+                          (or (member spec '(t standard-object))
+                              (source-class-p build spec))
+                          (not (contains-next-method-ref-p body)))
+               (unsupported :custom-record-protocol
+                            "Only INITIALIZE-INSTANCE :BEFORE/:AFTER methods on owned classes are supported: ~S."
+                            form)))))
+        ((member name '(make-instance allocate-instance
+                        shared-initialize reinitialize-instance
+                        slot-missing slot-unbound))
+         (unsupported :custom-record-protocol
+                      "The initial record implementation requires stock ~S behavior." name))))))
+
+(defun collect-record-init-methods (build)
+  (let ((methods nil))
+    (dolist (form (build-method-sources build))
+      (when (eq (second form) 'initialize-instance)
+        (multiple-value-bind (qualifiers lambda-list body) (method-parts form)
+          (declare (ignore body))
+          (let* ((qualifier (first qualifiers))
+                 (spec (init-method-specializer lambda-list))
+                 (shape (method-lambda-shape (ordinary-method-lambda-list lambda-list))))
+            ;; Later definition for the same (qualifier, specializer) replaces earlier,
+            ;; matching ANSI CL DEFMETHOD semantics.
+            (setf methods
+                  (delete-if (lambda (m)
+                               (and (eq (record-init-method-qualifier m) qualifier)
+                                    (eq (record-init-method-specializer m) spec)))
+                             methods))
+            (push (make-record-init-method
+                   :qualifier qualifier
+                   :specializer spec
+                   :helper-name (fresh-name build (if (eq qualifier :before) "INIT-BEFORE" "INIT-AFTER"))
+                   :shape shape
+                   :form form)
+                  methods)))))
+    (nreverse methods)))
+
+(defun applicable-init-methods (init-methods description qualifier)
+  (let* ((cpl (append (class-description-cpl description) '(standard-object t)))
+         (matching (remove-if-not
+                    (lambda (m)
+                      (and (eq (record-init-method-qualifier m) qualifier)
+                           (member (record-init-method-specializer m) cpl :test #'eq)))
+                    init-methods)))
+    (sort (copy-list matching)
+          (if (eq qualifier :before) #'< #'>)
+          :key (lambda (m) (position (record-init-method-specializer m) cpl :test #'eq)))))
+
+(defun has-before-init-method-p (build description)
+  (let ((cpl (append (class-description-cpl description) '(standard-object t))))
+    (some (lambda (form)
+            (and (eq (second form) 'initialize-instance)
+                 (multiple-value-bind (qualifiers lambda-list body) (method-parts form)
+                   (declare (ignore body))
+                   (and (equal qualifiers '(:before))
+                        (member (init-method-specializer lambda-list) cpl :test #'eq)))))
+          (build-method-sources build))))
 
 (defun prepare-slot-description (build class-name precedence slot index)
   (let ((name (closer-mop:slot-definition-name slot))
@@ -368,9 +448,10 @@
            `(error 'type-error :datum ,access :expected-type ',type))
           (t `(the ,(rewrite-type build type :closed) ,access)))))
 
-(defun slot-always-bound-p (build slot)
+(defun slot-always-bound-p (build description slot)
   (let ((usage (build-usage build)))
     (and (slot-description-initform-p slot)
+         (not (has-before-init-method-p build description))
          (not (usage-computed-p usage :unbind))
          (not (usage-slot-p usage :unbind (slot-description-name slot))))))
 
@@ -382,7 +463,7 @@ and classes with >60 potentially-unbound slots never allocate bignums."
     (let ((words nil)
           (bit-index 0))
       (dolist (slot (class-description-slots description))
-        (if (slot-always-bound-p build slot)
+        (if (slot-always-bound-p build description slot)
             (setf (slot-description-bound-accessor slot) nil
                   (slot-description-bound-bit slot) nil)
             (let* ((word-idx (floor bit-index +record-bound-word-bits+))
@@ -518,10 +599,54 @@ and classes with >60 potentially-unbound slots never allocate bignums."
                     `((,slot) (funcall #',(record-slot-function build operation slot) ,@arguments)))
             (otherwise (,(closed-name build '%record-invalid-slot) ,object ,slot-name))))))))
 
-(defun emit-record-constructor (build description)
-  (let ((args (gensym "INITARGS")) (object (gensym "RECORD"))
-        (value (gensym "VALUE")) (presentp (gensym "PRESENT"))
-        (lookup (closed-name build '%find-initarg)))
+(defun emit-record-init-method (build init-method)
+  (multiple-value-bind (qualifiers lambda-list body)
+      (method-parts (record-init-method-form init-method))
+    (declare (ignore qualifiers))
+    (let* ((ordinary (ordinary-method-lambda-list lambda-list))
+           (shape (record-init-method-shape init-method))
+           (ignored-rest nil)
+           (helper-ll
+             (cond
+               ((lambda-shape-keyp shape)
+                (permissive-method-lambda-list ordinary))
+               ((lambda-shape-rest shape)
+                ordinary)
+               (t
+                (let ((aux (position '&aux ordinary))
+                      (rest-var (gensym "INITARGS")))
+                  (setf ignored-rest rest-var)
+                  (append (if aux (subseq ordinary 0 aux) ordinary)
+                          (list '&rest rest-var)
+                          (when aux (nthcdr aux ordinary))))))))
+      (multiple-value-bind (prefix executable) (body-parts body)
+        (let ((rewritten
+                (rewrite-form build
+                              `(lambda ,helper-ll
+                                 ,@(build-optimize-declarations build)
+                                 ,@(when ignored-rest `((declare (ignore ,ignored-rest))))
+                                 ,@prefix
+                                 ,@executable)
+                              :closed)))
+          (emit-form build
+                     `(defun ,(record-init-method-helper-name init-method) ,@(rest rewritten))))))))
+
+(defun emit-record-constructor (build description &optional init-methods)
+  (let* ((args (gensym "INITARGS")) (object (gensym "RECORD"))
+         (value (gensym "VALUE")) (presentp (gensym "PRESENT"))
+         (lookup (closed-name build '%find-initarg))
+         (before-methods (applicable-init-methods init-methods description :before))
+         (after-methods (applicable-init-methods init-methods description :after))
+         (all-methods (append before-methods after-methods))
+         (allow-all-keys-p (some (lambda (m) (lambda-shape-allow (record-init-method-shape m)))
+                                 all-methods))
+         (valid-initargs
+           (remove-duplicates
+            (append (list :allow-other-keys)
+                    (loop for slot in (class-description-slots description)
+                          append (slot-description-initargs slot))
+                    (loop for m in all-methods
+                          append (lambda-shape-keys (record-init-method-shape m)))))))
     (emit-form
      build
      `(defun ,(class-description-constructor description) (&rest ,args)
@@ -532,22 +657,29 @@ and classes with >60 potentially-unbound slots never allocate bignums."
                 collect
                 `(unless (nth-value 1 (,lookup ,args '(,key)))
                    (setf ,args (append ,args (list ',key ,(rewrite-form build form :closed))))))
-        (,(closed-name build '%check-initargs)
-         ,args ',(remove-duplicates
-                  (cons :allow-other-keys
-                        (loop for slot in (class-description-slots description)
-                              append (slot-description-initargs slot))))
-         ',(class-description-name description))
+        ,@(unless allow-all-keys-p
+            `((,(closed-name build '%check-initargs)
+               ,args ',valid-initargs
+               ',(class-description-name description))))
         (let ((,object (,(class-description-allocator description))))
+          ,@(loop for m in before-methods
+                  collect `(apply #',(record-init-method-helper-name m) ,object ,args))
           ,@(loop for slot in (class-description-slots description)
+                  for bound-acc = (slot-description-bound-accessor slot)
+                  for bound-bit = (slot-description-bound-bit slot)
                   collect
                   `(multiple-value-bind (,value ,presentp)
                        (,lookup ,args ',(slot-description-initargs slot))
                      (cond (,presentp
                             (setf (,(record-slot-function build :read (slot-description-name slot)) ,object) ,value))
                            ,@(when (slot-description-initform-p slot)
-                               `((t (setf (,(record-slot-function build :read (slot-description-name slot)) ,object)
-                                          ,(rewrite-form build (slot-description-initform slot) :closed))))))))
+                               `((,(if (and before-methods bound-acc)
+                                       `(not (logbitp ,bound-bit (,bound-acc ,object)))
+                                       t)
+                                  (setf (,(record-slot-function build :read (slot-description-name slot)) ,object)
+                                        ,(rewrite-form build (slot-description-initform slot) :closed))))))))
+          ,@(loop for m in after-methods
+                  collect `(apply #',(record-init-method-helper-name m) ,object ,args))
           ,object)))))
 
 (defun emit-record-make-instance-binding (build)
@@ -613,8 +745,11 @@ and classes with >60 potentially-unbound slots never allocate bignums."
       (emit-record-slot-errors build)
       (dolist (operation '(:read :write :boundp :unbind))
         (emit-record-slot-dispatch build operation))))
-  (dolist (description (build-layouts build))
-    (emit-record-constructor build description))
+  (let ((init-methods (collect-record-init-methods build)))
+    (dolist (m init-methods)
+      (emit-record-init-method build m))
+    (dolist (description (build-layouts build))
+      (emit-record-constructor build description init-methods)))
   ;; Construction is a published plan entry, so its binding always exists.
   ;; Only its computed-class arm depends on the logical class table.
   (emit-record-make-instance-binding build))

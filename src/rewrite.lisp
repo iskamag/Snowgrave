@@ -171,6 +171,10 @@
                              (rewrite-body-declarations build (cddr definition) phase)))
                     (second node))
             (rewrite-body-declarations build (cddr node) phase)))
+    (dotimes
+     (destructuring-bind (var count &rest tail) (second node)
+       `(dotimes (,(rewrite-variable-name build var phase) ,count ,@tail)
+          ,@(rewrite-body-declarations build (cddr node) phase))))
     (locally
      (cons 'locally (rewrite-body-declarations build (rest node) phase)))))
 
@@ -216,7 +220,7 @@
                  (if (function-name-p target)
                      (values (list 'function (resolve-function-reference build target phase lexical)) t)
                      node)))
-              ((member (first node) '(lambda let let* flet labels locally))
+              ((member (first node) '(lambda let let* flet labels dotimes locally))
                (let ((replacement (rewrite-binding-form build node phase)))
                  (if (equal replacement node) node replacement)))
               ((and (symbolp (first node)) (source-local-function-p (first node) lexical)) node)

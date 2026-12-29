@@ -385,3 +385,104 @@
                                                   :roles roles)))
               (check (equal '(:protected t) (multiple-value-list (funcall bound-u2)))
                      "Configured union role dynamic TYPEP + OR-NULL narrowing failed on guarded-space"))))))))
+
+(defun initialize-instance-hook-tests ()
+  (multiple-value-bind (unit package)
+        (make-fixture
+         :initialize-instance-hooks
+         "((defclass base-alloc ()
+            ((base :initarg :base :initform 0 :accessor alloc-base)
+             (limit :initarg :limit :initform 64 :accessor alloc-limit)
+             (cursor :initarg :cursor :initform nil :accessor alloc-cursor)
+             (pre-set :initarg :pre-set :initform :from-initform :accessor alloc-pre-set)
+             (log :initform nil :accessor alloc-log)))
+          (defclass bump-alloc (base-alloc)
+            ((scale :initform 1 :accessor alloc-scale)))
+          (defclass open-keys-alloc (base-alloc) ())
+          (defmethod initialize-instance :before ((a base-alloc) &key pre-fill)
+            (let ((was-bound (slot-boundp a 'pre-set)))
+              (when pre-fill
+                (setf (slot-value a 'pre-set) pre-fill))
+              (setf (slot-value a 'log)
+                    (cons (list :before-base was-bound)
+                          (if (slot-boundp a 'log) (slot-value a 'log) nil)))))
+          (defmethod initialize-instance :before ((a bump-alloc) &key)
+            (setf (slot-value a 'log)
+                  (cons :before-child
+                        (if (slot-boundp a 'log) (slot-value a 'log) nil))))
+          (defmethod initialize-instance :after ((a base-alloc) &key cursor base)
+            (when (and (null cursor) base)
+              (setf (alloc-cursor a) base))
+            (setf (alloc-log a) (cons :after-base (alloc-log a))))
+          (defmethod initialize-instance :after ((a bump-alloc) &key (scale 2 scale-p))
+            (setf (alloc-scale a) (if scale-p (* scale 10) scale))
+            (setf (alloc-log a) (cons :after-child (alloc-log a))))
+          (defmethod initialize-instance :after ((a open-keys-alloc) &rest args &key &allow-other-keys)
+            (setf (alloc-log a) (cons (list :open-keys (length args)) (alloc-log a))))
+          (defun make-bump-default ()
+            (make-instance 'bump-alloc :base 100 :limit 256))
+          (defun make-bump-custom ()
+            (make-instance 'bump-alloc :base 100 :cursor 140 :scale 5 :pre-fill :from-before))
+          (defun make-open-keys ()
+            (make-instance 'open-keys-alloc :base 10 :anything-goes 999))
+          (defun make-bad-key ()
+            (make-instance 'bump-alloc :base 10 :unknown-arg 1))
+          (defun entry ()
+            (let ((a (make-bump-default))
+                  (b (make-bump-custom))
+                  (c (make-open-keys)))
+              (values
+               (list (alloc-base a) (alloc-limit a) (alloc-cursor a) (alloc-pre-set a)
+                     (alloc-scale a) (nreverse (copy-list (alloc-log a))))
+               (list (alloc-base b) (alloc-limit b) (alloc-cursor b) (alloc-pre-set b)
+                     (alloc-scale b) (nreverse (copy-list (alloc-log b))))
+               (list (alloc-base c) (alloc-cursor c) (nreverse (copy-list (alloc-log c))))))))"
+         "(entry make-bump-default make-bump-custom make-open-keys make-bad-key)"
+         "((entry ()) (make-bump-default ()) (make-bump-custom ()) (make-open-keys ()) (make-bad-key ()))"
+         "(alloc-base (setf alloc-base) alloc-limit (setf alloc-limit)
+           alloc-cursor (setf alloc-cursor) alloc-pre-set (setf alloc-pre-set)
+           alloc-log (setf alloc-log) alloc-scale (setf alloc-scale))")
+      (compare-entry unit package "ENTRY" nil
+                     '(((100 256 100 :from-initform 2 (:before-child (:before-base nil) :after-base :after-child))
+                        (100 64 140 :from-before 50 (:before-child (:before-base nil) :after-base :after-child))
+                        (10 10 ((:before-base nil) :after-base (:open-keys 4))))
+                       nil))
+      (check-signals (program-error)
+        (funcall (snowgrave:unit-function unit (find-symbol "MAKE-BAD-KEY" package)))
+        "Unknown initarg was not rejected when INITIALIZE-INSTANCE :BEFORE/:AFTER has no &ALLOW-OTHER-KEYS"))
+    ;; Closing a unit with INITIALIZE-INSTANCE :BEFORE/:AFTER directly via CLOSE-SOURCE-UNIT
+    ;; must NOT install any methods on global CL:INITIALIZE-INSTANCE.
+    (let* ((pkg (make-package (symbol-name (gensym "SNOWGRAVE-NO-POLLUTE-")) :use '(:cl)))
+           (forms (fixture-read pkg
+                    "((defclass pbox () ((v :initarg :v :initform 1 :accessor pbox-v)))
+                      (defmethod initialize-instance :after ((b pbox) &key (bump 0))
+                        (incf (pbox-v b) bump))
+                      (defun mk () (pbox-v (make-instance 'pbox :bump 9))))"))
+           (before (length (closer-mop:generic-function-methods #'initialize-instance))))
+      (unwind-protect
+           (let ((closed (snowgrave:close-source-unit
+                          (list :forms forms)
+                          :unit-name (intern "NO-POLLUTE" pkg)
+                          :entries (list (intern "MK" pkg))
+                          :external-domains (list (list (intern "MK" pkg) nil)))))
+             (check (= 10 (funcall (snowgrave:unit-function closed (intern "MK" pkg))))
+                    "Direct CLOSE-SOURCE-UNIT INITIALIZE-INSTANCE :AFTER failed")
+             (check (= before (length (closer-mop:generic-function-methods #'initialize-instance)))
+                    "Closed INITIALIZE-INSTANCE :BEFORE/:AFTER polluted global CL:INITIALIZE-INSTANCE"))
+        (delete-package pkg)))
+    ;; Primary, :AROUND, and CALL-NEXT-METHOD in INITIALIZE-INSTANCE remain refused.
+    (dolist (bad-def
+             '("(defmethod initialize-instance ((x box) &key) x)"
+               "(defmethod initialize-instance :around ((x box) &key) (call-next-method))"
+               "(defmethod initialize-instance :after ((x box) &key) (call-next-method))"))
+      (let* ((pkg (make-package (symbol-name (gensym "SNOWGRAVE-BAD-INIT-")) :use '(:cl)))
+             (forms (fixture-read pkg (format nil "((defclass box () ((v :initarg :v :initform 0))) ~A (defun mk () (make-instance 'box)))" bad-def))))
+        (unwind-protect
+             (check-signals (snowgrave:snowgrave-error :custom-record-protocol)
+               (snowgrave:close-source-unit
+                (list :forms forms)
+                :unit-name (intern "BAD-INIT" pkg)
+                :entries (list (intern "MK" pkg))
+                :external-domains (list (list (intern "MK" pkg) nil)))
+               "Unsupported INITIALIZE-INSTANCE ~A was not refused" bad-def)
+          (delete-package pkg)))))

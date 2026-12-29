@@ -62,6 +62,18 @@ preserving declarations via LOCALLY without touching binding/declaration syntax.
                                                 (cons (first place) (mapcar #'strip (rest place)))
                                                 place)
                                             (strip val)))))
+               ((dotimes %dotimes)
+                (let* ((taggedp (eq (first node) '%dotimes))
+                       (bname (when taggedp (second node)))
+                       (spec (if taggedp (third node) (second node)))
+                       (body (if taggedp (cdddr node) (cddr node))))
+                  (destructuring-bind (var count &optional (res nil res-p)) spec
+                    (multiple-value-bind (prefix exec) (body-parts body)
+                      (let ((new-spec `(,var ,(strip count) ,@(when res-p (list (strip res)))))
+                            (new-exec (mapcar (lambda (item) (if (atom item) item (strip item))) exec)))
+                        (if taggedp
+                            `(%dotimes ,bname ,new-spec ,@prefix ,@new-exec)
+                            `(dotimes ,new-spec ,@prefix ,@new-exec)))))))
                (multiple-value-bind
                 `(multiple-value-bind ,(second node) ,(strip (third node))
                    ,@(strip-body (cdddr node))))

@@ -338,7 +338,8 @@
             (push (second form) (build-types build)))
            (defgeneric (pushnew (second form) (build-generics build) :test #'equal))
            (defmethod (push form (build-method-sources build))
-                      (pushnew (second form) (build-generics build) :test #'equal))
+                      (unless (eq (second form) 'initialize-instance)
+                        (pushnew (second form) (build-generics build) :test #'equal)))
            (defun (push (second form) (build-functions build)))
            ((defvar defparameter defconstant)
             (push (second form) (build-globals build))
@@ -481,22 +482,26 @@
         ,@(unless (assoc :method-class (cdddr form))
             '((:method-class closer-mop:standard-method)))))
     (defmethod
-     (multiple-value-bind (qualifiers lambda-list body) (method-parts form)
-       (let ((name (second form)))
-         (multiple-value-bind (prefix executable) (body-parts body)
-           `(closer-mop:defmethod ,(if (member name '(initialize-instance shared-initialize)) name (open-name build name))
-                ,@qualifiers
-                ,(mapcar (lambda (item)
-                           (if (and (consp item)
-                                    (or (source-class-p build (second item))
-                                        (source-struct-class-p build (second item))))
-                               (list (first item) (open-name build (second item))) item))
-                         lambda-list)
-              ,@(cddr (rewrite-form build `(lambda ,(ordinary-method-lambda-list lambda-list)
-                                             ,@(build-optimize-declarations build)
-                                             ,@prefix
-                                             ,(source-block-form name executable))
-                                    :open)))))))
+     (let ((name (second form)))
+       ;; Owned INITIALIZE-INSTANCE :BEFORE/:AFTER methods are lowered directly
+       ;; into closed record constructors; never install methods on global
+       ;; CL:INITIALIZE-INSTANCE in the host image.
+       (unless (eq name 'initialize-instance)
+         (multiple-value-bind (qualifiers lambda-list body) (method-parts form)
+           (multiple-value-bind (prefix executable) (body-parts body)
+             `(closer-mop:defmethod ,(if (eq name 'shared-initialize) name (open-name build name))
+                  ,@qualifiers
+                  ,(mapcar (lambda (item)
+                             (if (and (consp item)
+                                      (or (source-class-p build (second item))
+                                          (source-struct-class-p build (second item))))
+                                 (list (first item) (open-name build (second item))) item))
+                           lambda-list)
+                ,@(cddr (rewrite-form build `(lambda ,(ordinary-method-lambda-list lambda-list)
+                                               ,@(build-optimize-declarations build)
+                                               ,@prefix
+                                               ,(source-block-form name executable))
+                                      :open))))))))
     (defun
      (multiple-value-bind (prefix executable) (body-parts (cdddr form))
        (let ((lambda-form (rewrite-form build `(lambda ,(third form)
