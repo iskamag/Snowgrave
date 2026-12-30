@@ -7,9 +7,11 @@
 
 (defstruct slot-description
   name field index type storage-type storage-initform initargs initform initform-p
+  (metaclass 'closer-mop:standard-effective-slot-definition)
   (bound-accessor nil) (bound-bit nil) (immutable-p nil :type boolean))
 (defstruct class-description
-  name type allocator constructor predicate (bound-accessors nil) slots cpl defaults)
+  name type allocator constructor predicate (metaclass 'standard-class)
+  (bound-accessors nil) slots cpl defaults)
 
 (defun find-record-class (build name)
   (find name (build-layouts build) :key #'class-description-name :test #'eq))
@@ -273,11 +275,83 @@
                         (member (init-method-specializer lambda-list) cpl :test #'eq)))))
           (build-method-sources build))))
 
-(defun prepare-slot-description (build class-name precedence slot index)
+(defun %finalize-class-if-needed (class)
+  (unless (closer-mop:class-finalized-p class)
+    (closer-mop:finalize-inheritance class))
+  class)
+
+(defun %method-applicable-to-classes-p (method classes)
+  (let ((specializers (closer-mop:method-specializers method)))
+    (and (= (length specializers) (length classes))
+         (every (lambda (spec cls)
+                  (and (not (typep spec 'closer-mop:eql-specializer))
+                       (member spec (closer-mop:class-precedence-list
+                                     (%finalize-class-if-needed cls))
+                               :test #'eq)))
+                specializers classes))))
+
+(defun %method-has-matching-eql-specializer-p (method targets)
+  (some (lambda (spec)
+          (and (typep spec 'closer-mop:eql-specializer)
+               (member (closer-mop:eql-specializer-object spec) targets :test #'eq)))
+        (closer-mop:method-specializers method)))
+
+(defun %stock-gf-protocol-p (gf stock-classes custom-classes eql-targets)
+  (every (lambda (method)
+           (and (not (%method-has-matching-eql-specializer-p method eql-targets))
+                (eq (not (null (%method-applicable-to-classes-p method stock-classes)))
+                    (not (null (%method-applicable-to-classes-p method custom-classes))))))
+         (closer-mop:generic-function-methods gf)))
+
+(defun %stock-metaclass-p (class source-name)
+  (let* ((meta (class-of class))
+         (std-meta (find-class 'standard-class))
+         (std-obj (find-class 'standard-object))
+         (t-class (find-class t)))
+    (and (subtypep meta std-meta)
+         (progn
+           (%finalize-class-if-needed class)
+           (or (eq meta std-meta)
+               (let ((targets (list class meta source-name (class-name class))))
+                 (and (%stock-gf-protocol-p #'allocate-instance
+                                            (list std-meta) (list meta) targets)
+                      (%stock-gf-protocol-p #'make-instance
+                                            (list std-meta) (list meta) targets)
+                      (%stock-gf-protocol-p #'slot-unbound
+                                            (list std-meta std-obj t-class)
+                                            (list meta class t-class) targets)
+                      (%stock-gf-protocol-p #'slot-missing
+                                            (list std-meta std-obj t-class t-class)
+                                            (list meta class t-class t-class) targets))))))))
+
+(defun %stock-slot-protocol-p (class slot)
+  (let* ((meta (class-of class))
+         (slot-meta (class-of slot))
+         (std-meta (find-class 'standard-class))
+         (std-obj (find-class 'standard-object))
+         (std-slot (find-class 'closer-mop:standard-effective-slot-definition))
+         (t-class (find-class t)))
+    (and (subtypep slot-meta std-slot)
+         (or (and (eq meta std-meta) (eq slot-meta std-slot))
+             (let ((targets (list class meta slot slot-meta)))
+               (and (%stock-gf-protocol-p #'closer-mop:slot-value-using-class
+                                          (list std-meta std-obj std-slot)
+                                          (list meta class slot-meta) targets)
+                    (%stock-gf-protocol-p (fdefinition '(setf closer-mop:slot-value-using-class))
+                                          (list t-class std-meta std-obj std-slot)
+                                          (list t-class meta class slot-meta) targets)
+                    (%stock-gf-protocol-p #'closer-mop:slot-boundp-using-class
+                                          (list std-meta std-obj std-slot)
+                                          (list meta class slot-meta) targets)
+                    (%stock-gf-protocol-p #'closer-mop:slot-makunbound-using-class
+                                          (list std-meta std-obj std-slot)
+                                          (list meta class slot-meta) targets)))))))
+
+(defun prepare-slot-description (build class class-name precedence slot index)
   (let ((name (closer-mop:slot-definition-name slot))
         (type (restore-record-type build (closer-mop:slot-definition-type slot))))
-    (unless (eq (class-of slot) (find-class 'closer-mop:standard-effective-slot-definition))
-      (unsupported :slot-metaclass "Slot ~S of ~S requires a stock effective slot definition."
+    (unless (%stock-slot-protocol-p class slot)
+      (unsupported :slot-metaclass "Slot ~S of ~S requires a stock slot-access protocol."
                    name class-name))
     (unless (eq (closer-mop:slot-definition-allocation slot) :instance)
       (unsupported :class-slot "Class slot ~S in ~S needs shared storage." name class-name))
@@ -286,13 +360,14 @@
     (multiple-value-bind (initform presentp) (source-slot-initform build precedence name)
       (make-slot-description
        :name name :field (fresh-name build "RECORD-FIELD") :index index :type type
+       :metaclass (class-name (class-of slot))
        :initargs (copy-list (closer-mop:slot-definition-initargs slot))
        :initform initform :initform-p presentp))))
 
 (defun prepare-class-description (build name)
   (let ((class (find-class (open-name build name))))
-    (unless (eq (class-of class) (find-class 'standard-class))
-      (unsupported :metaclass "Class ~S needs a standard-class layout." name))
+    (unless (%stock-metaclass-p class name)
+      (unsupported :metaclass "Class ~S needs a stock standard-class runtime layout." name))
     (closer-mop:finalize-inheritance class)
     (dolist (parent (closer-mop:class-direct-superclasses class))
       (unless (or (source-class-for-metaobject build parent)
@@ -308,11 +383,12 @@
        :allocator (fresh-name build "ALLOCATE-RECORD")
        :constructor (fresh-name build "MAKE-RECORD")
        :predicate (fresh-name build "RECORD-P")
+       :metaclass (class-name (class-of class))
        :cpl precedence
        :defaults (loop for (key) in (closer-mop:class-default-initargs class)
                        collect (list key (source-default-initarg build precedence key)))
        :slots (loop for slot in (closer-mop:class-slots class) for index from 0
-                    collect (prepare-slot-description build name precedence slot index))))))
+                    collect (prepare-slot-description build class name precedence slot index))))))
 
 (defun record-float-format (type)
   ;; Retain the declared spelling when this host aliases float formats that

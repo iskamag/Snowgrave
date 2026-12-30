@@ -31,6 +31,7 @@
     (dispatch-pruning-and-forward-slot-tests)
     (dynamic-typep-tests)
     (initialize-instance-hook-tests)
+    (cold-metaclass-tests)
     (control-tests)
     (binding-tests)
     (native-partition-tests)

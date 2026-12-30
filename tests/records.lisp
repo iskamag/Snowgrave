@@ -486,3 +486,90 @@
                 :external-domains (list (list (intern "MK" pkg) nil)))
                "Unsupported INITIALIZE-INSTANCE ~A was not refused" bad-def)
           (delete-package pkg)))))
+
+(defclass cold-tagged-class (standard-class)
+  ((kind :initarg :kind :initform nil :reader cold-tagged-class-kind)))
+
+(defmethod closer-mop:validate-superclass ((c cold-tagged-class) (s standard-class)) t)
+(defmethod closer-mop:validate-superclass ((c standard-class) (s cold-tagged-class)) t)
+
+(defclass cold-tagged-direct-slot (closer-mop:standard-direct-slot-definition)
+  ((tag :initarg :tag :initform nil :reader cold-slot-tag)))
+
+(defclass cold-tagged-effective-slot (closer-mop:standard-effective-slot-definition)
+  ((tag :initarg :tag :initform nil :reader cold-slot-tag)))
+
+(defmethod closer-mop:direct-slot-definition-class ((c cold-tagged-class) &rest initargs)
+  (declare (ignore initargs))
+  (find-class 'cold-tagged-direct-slot))
+
+(defmethod closer-mop:effective-slot-definition-class ((c cold-tagged-class) &rest initargs)
+  (declare (ignore initargs))
+  (find-class 'cold-tagged-effective-slot))
+
+(defmethod closer-mop:compute-effective-slot-definition ((c cold-tagged-class) name direct-slots)
+  (let ((eff (call-next-method)))
+    (setf (slot-value eff 'tag)
+          (some (lambda (d) (when (typep d 'cold-tagged-direct-slot) (cold-slot-tag d)))
+                direct-slots))
+    eff))
+
+(defclass custom-svuc-class (standard-class) ())
+(defmethod closer-mop:validate-superclass ((c custom-svuc-class) (s standard-class)) t)
+(defmethod closer-mop:slot-value-using-class ((c custom-svuc-class) obj slotd)
+  (declare (ignore obj slotd))
+  :intercepted)
+
+(defclass custom-alloc-class (standard-class) ())
+(defmethod closer-mop:validate-superclass ((c custom-alloc-class) (s standard-class)) t)
+(defmethod allocate-instance ((c custom-alloc-class) &rest initargs)
+  (declare (ignore initargs))
+  (call-next-method))
+
+(defun cold-metaclass-tests ()
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :cold-metaclass
+       "((defclass tagged-base ()
+            ((a :initarg :a :initform 1 :accessor tagged-a :tag :primary))
+            (:metaclass snowgrave.tests::cold-tagged-class)
+            (:kind :base))
+          (defclass tagged-child (tagged-base)
+            ((b :initarg :b :initform 2 :accessor tagged-b :tag :secondary))
+            (:metaclass snowgrave.tests::cold-tagged-class)
+            (:kind :child))
+          (defgeneric tagged-sum (x))
+          (defmethod tagged-sum ((x tagged-base)) (tagged-a x))
+          (defmethod tagged-sum ((x tagged-child)) (+ (tagged-a x) (tagged-b x)))
+          (defun entry (n)
+            (let ((x (make-instance 'tagged-child :a n :b (+ n 5))))
+              (setf (tagged-a x) (+ (tagged-a x) 1))
+              (values (tagged-sum x)
+                      (typep x 'tagged-base)
+                      (typep x 'tagged-child)
+                      (class-name (class-of (class-of x)))
+                      (class-name (class-of (first (closer-mop:class-slots (class-of x)))))))))"
+       "(entry)" "((entry (integer)))" "(tagged-a (setf tagged-a) tagged-b (setf tagged-b) tagged-sum)"
+       :universe "(tagged-base tagged-child integer)")
+    (compare-entry unit package "ENTRY" '(10)
+                   '((26 t t cold-tagged-class cold-tagged-effective-slot) nil))
+    (check (>= (count 'defstruct (snowgrave:unit-source unit) :key #'first) 2)
+           "Cold-metaclass classes were not lowered to DEFSTRUCT")
+    (check (equal (multiple-value-list
+                   (funcall (snowgrave:bind-entry unit (find-symbol "ENTRY" package) '(10))))
+                  '(26 t t cold-tagged-class cold-tagged-effective-slot))
+           "Configured BIND-ENTRY failed on cold-metaclass unit"))
+  (check-signals (snowgrave:snowgrave-error :slot-metaclass)
+    (make-fixture
+     :reject-custom-svuc
+     "((defclass bad-svuc () ((x :initform 1)) (:metaclass snowgrave.tests::custom-svuc-class))
+        (defun entry () (slot-value (make-instance 'bad-svuc) 'x)))"
+     "(entry)" "((entry ()))" "()")
+    "Metaclass overriding SLOT-VALUE-USING-CLASS was not refused")
+  (check-signals (snowgrave:snowgrave-error :metaclass)
+    (make-fixture
+     :reject-custom-alloc
+     "((defclass bad-alloc () ((x :initform 1)) (:metaclass snowgrave.tests::custom-alloc-class))
+        (defun entry () (slot-value (make-instance 'bad-alloc) 'x)))"
+     "(entry)" "((entry ()))" "()")
+    "Metaclass overriding ALLOCATE-INSTANCE was not refused"))
