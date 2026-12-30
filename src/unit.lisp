@@ -79,8 +79,13 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
                              collect (closed-name build (second form)))
    :entries (loop for (name domains) in (getf (build-declaration build) :external-domains)
                   for def = (find-source-definition build 'defun name)
-                  for variable-arity-p = (and def
-                                              (nth-value 1 (entry-required-parameters name (third def))))
+                  for gp = (unless def
+                             (find name (build-generic-plans build)
+                                   :key #'generic-plan-source :test #'equal))
+                  for variable-arity-p = (cond (def (nth-value 1 (entry-required-parameters name (third def))))
+                                               (gp (or (plusp (generic-plan-optional gp))
+                                                       (generic-plan-variable-tail gp)))
+                                               (t nil))
                   collect (list name
                                 (mapcar (lambda (type) (rewrite-type build type :closed)) domains)
                                 variable-arity-p))
@@ -146,8 +151,9 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
                  (unsupported :partial-cohort
                               "~S must name the complete owned set ~S." key actual))))
     (dolist (entry (getf declaration :entries))
-      (unless (member entry (build-functions build) :test #'equal)
-        (unsupported :entry "Entry ~S needs an owned ordinary definition." entry)))
+      (unless (or (member entry (build-functions build) :test #'equal)
+                  (member entry (build-generics build) :test #'equal))
+        (unsupported :entry "Entry ~S needs an owned function or generic definition." entry)))
     (validate-declaim-targets build)))
 
 (defun compile-open-cohort (build)
@@ -214,10 +220,14 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
         :profile :source-core
         :classes (copy-list (build-classes build))
         :entries (loop for name in (getf (build-declaration build) :entries)
-                       for symbol = (closed-name build name)
+                       for closed = (closed-name build name)
                        collect (list :name name
-                                     :code-key (list (package-name (symbol-package symbol))
-                                                     (symbol-name symbol))))))
+                                     :code-key (if (consp closed)
+                                                   (list 'setf
+                                                         (package-name (symbol-package (second closed)))
+                                                         (symbol-name (second closed)))
+                                                   (list (package-name (symbol-package closed))
+                                                         (symbol-name closed)))))))
 
 (defun compile-closed-unit (build)
   (let ((forms (generate-closed-source build))

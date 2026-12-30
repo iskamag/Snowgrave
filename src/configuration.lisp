@@ -5,9 +5,17 @@
 ;;; mutable. Source specialization selects EMFs and physical slots from declared
 ;;; roles and lexical facts. An unresolved selector is rejected before compilation.
 
+(defstruct (runtime-arg (:constructor runtime-arg (type)))
+  "Placeholder for a runtime-supplied parameter in SNOWGRAVE:BIND-ENTRY."
+  type)
+
 (defstruct configuration
   unit roles fields inferred-roles inferred-fields entry write-fields emitted functions
   (vector-roles (make-hash-table :test #'eq))
+  (inferred-vector-types (make-hash-table :test #'eq))
+  (inferred-mutable-types (make-hash-table :test #'eq))
+  (inferred-vector-slot-types (make-hash-table :test #'eq))
+  (reachable-classes nil)
   (specializations (make-hash-table :test #'equal))
   (mutations (make-hash-table :test #'eq))
   (captures (make-array 0 :adjustable t :fill-pointer 0))
@@ -126,6 +134,95 @@
       (configuration-layout unit value)
       (and (arrayp value) (not (simple-vector-p value)) (not (stringp value)))))
 
+(defun resolve-runtime-arg-type (unit type)
+  "Resolve source class names inside TYPE to UNIT's closed record types (including all subclasses)."
+  (let ((layouts (unit-plan-layouts (closed-unit-plan unit))))
+    (labels ((resolve (ty)
+               (cond
+                 ((symbolp ty)
+                  (let ((subclasses (loop for l in layouts
+                                          when (member ty (class-description-cpl l) :test #'eq)
+                                            collect (class-description-type l))))
+                    (cond ((null subclasses) ty)
+                          ((null (rest subclasses)) (first subclasses))
+                          (t (cons 'or subclasses)))))
+                 ((and (consp ty) (member (first ty) '(or and not)))
+                  (cons (first ty) (mapcar #'resolve (rest ty))))
+                 (t ty))))
+      (resolve type))))
+
+(defun lower-value (unit value &key (memo (make-hash-table :test #'eq)))
+  "Lower a live host CLOS object graph into UNIT's closed record representation.
+Preserves object identity, cycles, and slot boundness; copies SIMPLE-VECTOR and
+CONS containers so closed records never leak into host structures; shares raw
+typed arrays (such as u8/u64/bit vectors) without copying. Returns (VALUES LOWERED MEMO)."
+  (let* ((plan (closed-unit-plan unit))
+         (layouts (unit-plan-layouts plan))
+         (by-name (make-hash-table :test #'eq)))
+    (dolist (layout layouts)
+      (setf (gethash (class-description-name layout) by-name) layout))
+    (labels ((walk (val)
+               (when (or (null val) (eq val t) (numberp val) (symbolp val)
+                         (characterp val) (stringp val) (pathnamep val)
+                         (packagep val) (functionp val))
+                 (return-from walk val))
+               (multiple-value-bind (cached present) (gethash val memo)
+                 (when present (return-from walk cached)))
+               (when (configuration-layout unit val)
+                 (setf (gethash val memo) val)
+                 (return-from walk val))
+               (cond
+                 ((typep val 'standard-object)
+                  (let ((layout (gethash (class-name (class-of val)) by-name)))
+                    (unless layout
+                      (setf (gethash val memo) val)
+                      (return-from walk val))
+                    (let ((closed (funcall (class-description-allocator layout))))
+                      (setf (gethash val memo) closed)
+                      (dolist (slot (class-description-slots layout))
+                        (let ((sname (slot-description-name slot)))
+                          (if (slot-boundp val sname)
+                              (let ((lv (walk (slot-value val sname)))
+                                    (bacc (slot-description-bound-accessor slot)))
+                                (funcall (fdefinition (list 'setf (slot-description-field slot)))
+                                         lv closed)
+                                (when bacc
+                                  (let ((word (funcall bacc closed)))
+                                    (funcall (fdefinition (list 'setf bacc))
+                                             (logior word (ash 1 (slot-description-bound-bit slot)))
+                                             closed))))
+                              (when (null (slot-description-bound-accessor slot))
+                                (unsupported :lower-unbound-slot
+                                             "Host slot ~S on ~S is unbound, but closed layout requires it bound."
+                                             sname (class-description-name layout))))))
+                      closed)))
+                 ((simple-vector-p val)
+                  (let* ((len (length val))
+                         (copy (make-array len)))
+                    (setf (gethash val memo) copy)
+                    (dotimes (i len copy)
+                      (setf (svref copy i) (walk (svref val i))))))
+                 ((and (arrayp val) (eq (array-element-type val) t))
+                  (let* ((copy (make-array (array-dimensions val)
+                                           :adjustable (adjustable-array-p val)
+                                           :fill-pointer (and (array-has-fill-pointer-p val)
+                                                              (fill-pointer val))))
+                         (total (array-total-size val)))
+                    (setf (gethash val memo) copy)
+                    (dotimes (i total copy)
+                      (setf (row-major-aref copy i) (walk (row-major-aref val i))))))
+                 ((consp val)
+                  (let ((cell (cons nil nil)))
+                    (setf (gethash val memo) cell)
+                    (setf (car cell) (walk (car val))
+                          (cdr cell) (walk (cdr val)))
+                    cell))
+                 (t
+                  ;; Typed arrays (u8/u64/bit vectors), external structs, etc.
+                  (setf (gethash val memo) val)
+                  val))))
+      (values (walk value) memo))))
+
 (defun prepare-configuration (unit roots declarations)
   (validate-role-declarations unit declarations)
   (let ((configuration (make-configuration
@@ -134,51 +231,99 @@
                         :fields (make-hash-table :test #'eq)
                         :inferred-roles (make-hash-table :test #'eq)
                         :inferred-fields (make-hash-table :test #'eq)))
-        (seen (make-hash-table :test #'eq)))
-    (labels ((visit-value (val)
-               (if (simple-vector-p val)
-                   (loop for elem across val do (visit elem))
-                   (visit val)))
-             (infer-immutable-slots (layout object)
+        (seen (make-hash-table :test #'eq))
+        (seen-containers (make-hash-table :test #'eq))
+        (reachable-set (make-hash-table :test #'eq)))
+    (labels ((record-vec-types (vec)
+               (when (and (simple-vector-p vec) (plusp (length vec)) (component-vector-p unit vec))
+                 (let ((non-null nil))
+                   (loop for elem across vec do
+                     (when elem
+                       (pushnew (type-of elem) non-null :test #'eq)))
+                   (when non-null
+                     (setf (gethash vec (configuration-inferred-vector-types configuration))
+                           (remove-duplicates
+                            (append non-null
+                                    (gethash vec (configuration-inferred-vector-types configuration)))
+                            :test #'eq))
+                     non-null))))
+             (visit-value (val)
+               (cond
+                 ((or (null val) (runtime-arg-p val)) nil)
+                 ((simple-vector-p val)
+                  (unless (gethash val seen-containers)
+                    (setf (gethash val seen-containers) t)
+                    (record-vec-types val)
+                    (loop for elem across val do (visit-value elem))))
+                 ((consp val)
+                  (unless (gethash val seen-containers)
+                    (setf (gethash val seen-containers) t)
+                    (visit-value (car val))
+                    (visit-value (cdr val))))
+                 (t (visit val))))
+             (infer-slots (layout object)
                (let ((explicit (gethash object (configuration-roles configuration)))
                      (inferred-roles (configuration-inferred-roles configuration))
-                     (inferred-fields (configuration-inferred-fields configuration)))
+                     (inferred-fields (configuration-inferred-fields configuration))
+                     (mut-types (configuration-inferred-mutable-types configuration))
+                     (vec-slot-types (configuration-inferred-vector-slot-types configuration)))
                  (dolist (slot (class-description-slots layout))
-                   (let ((sname (slot-description-name slot)))
-                     (when (and (slot-description-immutable-p slot)
-                                (not (assoc sname explicit)))
-                       (let ((bound-acc (slot-description-bound-accessor slot)))
-                         (when (or (null bound-acc)
-                                   (logbitp (slot-description-bound-bit slot)
-                                            (funcall bound-acc object)))
-                           (let ((val (funcall (slot-description-field slot) object)))
-                             (cond
-                               ((auto-inferrable-role-value-p unit val)
-                                (let ((allowed (list val)))
-                                  (push (cons sname allowed) (gethash object inferred-roles))
-                                  (push (cons object allowed)
-                                        (gethash (slot-description-field slot) inferred-fields)))
-                                (when (configuration-layout unit val)
-                                  (visit-value val)))
-                               ((and (simple-vector-p val) (component-vector-p unit val))
-                                ;; Traverse component vectors to infer immutable slots on
-                                ;; reachable components, without sealing mutable vector contents.
-                                (visit-value val)))))))))))
+                   (let ((sname (slot-description-name slot))
+                         (field (slot-description-field slot))
+                         (bound-acc (slot-description-bound-accessor slot)))
+                     (when (or (null bound-acc)
+                               (logbitp (slot-description-bound-bit slot)
+                                        (funcall bound-acc object)))
+                       (let ((val (funcall field object)))
+                         (cond
+                           ((and (slot-description-immutable-p slot)
+                                 (not (assoc sname explicit)))
+                            (cond
+                              ((auto-inferrable-role-value-p unit val)
+                               (let ((allowed (list val)))
+                                 (push (cons sname allowed) (gethash object inferred-roles))
+                                 (push (cons object allowed) (gethash field inferred-fields)))
+                               (when (configuration-layout unit val)
+                                 (visit-value val)))
+                              ((and (simple-vector-p val) (component-vector-p unit val))
+                               (let ((non-null (record-vec-types val)))
+                                 (when non-null
+                                   (dolist (ty non-null)
+                                     (pushnew ty (gethash field vec-slot-types) :test #'eq))))
+                               (visit-value val))
+                              ((consp val) (visit-value val))))
+                           ((not (assoc sname explicit))
+                            ;; Mutable slot: never identity-seal; observe concrete types & traverse graph!
+                            (cond
+                              ((configuration-layout unit val)
+                               (pushnew (type-of val) (gethash field mut-types) :test #'eq)
+                               (visit-value val))
+                              ((and (simple-vector-p val) (component-vector-p unit val))
+                               (let ((non-null (record-vec-types val)))
+                                 (when non-null
+                                   (dolist (ty non-null)
+                                     (pushnew ty (gethash field vec-slot-types) :test #'eq))))
+                               (visit-value val))
+                              ((consp val) (visit-value val)))))))))))
              (visit (object)
                (let ((layout (configuration-layout unit object)))
                  (when (and layout (not (gethash object seen)))
-                   (setf (gethash object seen) t)
+                   (setf (gethash object seen) t
+                         (gethash (class-description-type layout) reachable-set) t)
                    (dolist (declaration declarations)
                      (when (member (first declaration) (class-description-cpl layout))
                        (dolist (group (rest declaration))
                          (dolist (val (register-role-group configuration layout object group))
                            (visit-value val)))))
-                   (infer-immutable-slots layout object)))))
-      (mapc #'visit roots))
+                   (infer-slots layout object)))))
+      (mapc #'visit-value roots))
+    (setf (configuration-reachable-classes configuration)
+          (loop for ty being the hash-keys of reachable-set collect ty))
     configuration))
 
 (defun check-configuration-arguments (unit entry arguments)
-  (let* ((row (assoc entry (unit-plan-entries (closed-unit-plan unit)) :test #'equal))
+  (let* ((plan (closed-unit-plan unit))
+         (row (assoc entry (unit-plan-entries plan) :test #'equal))
          (domains (second row))
          (variable-arity-p (third row)))
     (unless (if variable-arity-p
@@ -188,8 +333,24 @@
                    "Entry ~S expects ~:[~D~;at least ~D~] arguments."
                    entry variable-arity-p (length domains)))
     (loop for argument in arguments for domain in domains
-          unless (typep argument domain)
-            do (unsupported :configuration-arguments "Argument for ~S does not satisfy ~S." entry domain))))
+          do (if (runtime-arg-p argument)
+                 (let ((rty (resolve-runtime-arg-type unit (runtime-arg-type argument))))
+                   (unless (handler-case (progn (subtypep rty t) t) (error () nil))
+                     (unsupported :configuration-arguments
+                                  "Invalid runtime argument type specifier ~S for ~S."
+                                  (runtime-arg-type argument) entry))
+                   (unless (or (eq domain t) (subtypep rty domain))
+                     (unsupported :configuration-arguments
+                                  "Runtime argument type ~S for ~S does not satisfy ~S."
+                                  (runtime-arg-type argument) entry domain)))
+                 (unless (typep argument domain)
+                   (when (and (typep argument 'standard-object)
+                              (find (class-name (class-of argument)) (unit-plan-layouts plan)
+                                    :key #'class-description-name :test #'eq))
+                     (unsupported :configuration-arguments
+                                  "Argument for ~S is a host ~S instance; lower it first with SNOWGRAVE:LOWER-VALUE."
+                                  entry (class-name (class-of argument))))
+                   (unsupported :configuration-arguments "Argument for ~S does not satisfy ~S." entry domain))))))
 
 (defun same-configuration-roles-p (left right)
   "Compare frozen role facts without depending on traversal or group order."

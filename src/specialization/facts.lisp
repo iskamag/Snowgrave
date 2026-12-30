@@ -11,7 +11,8 @@
 (defstruct lambda-source form environment)
 
 (defstruct fact (type t) value known role-values vector-role-values callable (owned-callable nil :type boolean)
-           (mutable nil) (declared-type t) (refinement nil) (values-facts nil))
+           (mutable nil) (declared-type t) (refinement nil) (values-facts nil)
+           (observed-types nil) (observed-vector-types nil))
 
 (defstruct specialization name fact source (referenced nil :type boolean))
 
@@ -287,6 +288,8 @@ of variable names or :ALL."
                      :name name :id id
                      :fact (make-fact :type (refined-type (fact-type joined) declared)
                                       :vector-role-values (fact-vector-role-values joined)
+                                      :observed-types (fact-observed-types joined)
+                                      :observed-vector-types (fact-observed-vector-types joined)
                                       :owned-callable (fact-owned-callable joined)
                                       :mutable mut
                                       :declared-type declared)))))
@@ -311,6 +314,8 @@ of variable names or :ALL."
                              :name name :id (env-binding-id base)
                              :fact (make-fact :type (refined-type (fact-type in-fact) declared)
                                               :vector-role-values (fact-vector-role-values in-fact)
+                                              :observed-types (fact-observed-types in-fact)
+                                              :observed-vector-types (fact-observed-vector-types in-fact)
                                               :owned-callable (fact-owned-callable in-fact)
                                               :mutable mut
                                               :declared-type declared)))
@@ -356,6 +361,8 @@ of variable names or :ALL."
             (mapcar (lambda (v) (fact-identity-key configuration v)) (fact-role-values fact)))
           (when (fact-vector-role-values fact)
             (mapcar (lambda (v) (fact-identity-key configuration v)) (fact-vector-role-values fact)))
+          (fact-observed-types fact)
+          (fact-observed-vector-types fact)
           ;; Compare lambda syntax within the same contour. Do not descend into
           ;; lexical records: recursive LABELS scopes can contain cycles.
           (cond ((lambda-source-p callable)
@@ -396,6 +403,18 @@ of variable names or :ALL."
         (when (and lok rok (or lv rv))
           (remove-duplicates (append lv rv) :test #'eq))))))
 
+(defun fact-observed-types-union (left right)
+  (let ((lt (fact-observed-types left))
+        (rt (fact-observed-types right)))
+    (when (or lt rt)
+      (remove-duplicates (append lt rt) :test #'equal))))
+
+(defun fact-observed-vector-types-union (left right)
+  (let ((lt (fact-observed-vector-types left))
+        (rt (fact-observed-vector-types right)))
+    (when (or lt rt)
+      (remove-duplicates (append lt rt) :test #'equal))))
+
 (defun fact-union (configuration left right)
   (if (and (equal (fact-key configuration left) (fact-key configuration right))
            (null (fact-values-facts left))
@@ -403,6 +422,8 @@ of variable names or :ALL."
       left
       (make-fact :type (type-union (fact-type left) (fact-type right))
                  :vector-role-values (fact-vector-role-union left right)
+                 :observed-types (fact-observed-types-union left right)
+                 :observed-vector-types (fact-observed-vector-types-union left right)
                  :owned-callable (or (fact-owned-callable left) (fact-owned-callable right))
                  :values-facts (fact-values-union configuration left right))))
 

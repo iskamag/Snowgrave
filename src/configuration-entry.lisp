@@ -2,17 +2,21 @@
 
 ;;; A binding keeps its admitted facts; a generation owns only compiled code.
 ;;; Returned bridges never change identity when cold publication replaces code.
-(defstruct configured-binding name entry arguments roles fields inferred-roles inferred-fields vector-roles vector-snapshots generation)
-(defstruct configured-generation package function mutations)
+(defstruct configured-binding name entry arguments roles fields inferred-roles inferred-fields
+           vector-roles vector-snapshots inferred-vector-types inferred-mutable-types
+           inferred-vector-slot-types reachable-classes generation)
+(defstruct configured-generation package function mutations (direct-bridge-p nil :type boolean))
 
 ;; Keep post-commit housekeeping behind its own callable boundary.
 (declaim (notinline discard-configuration-package))
 
 (defun configuration-entry-name (unit entry)
   (let* ((metadata (find entry (getf (closed-unit-metadata unit) :entries)
-                         :key (lambda (row) (getf row :name))))
+                         :key (lambda (row) (getf row :name)) :test #'equal))
          (key (getf metadata :code-key)))
-    (find-symbol (second key) (first key))))
+    (if (and (consp key) (eq (first key) 'setf))
+        (list 'setf (find-symbol (third key) (second key)))
+        (find-symbol (second key) (first key)))))
 
 (defun index-configuration-functions (configuration)
   (let* ((unit (configuration-unit configuration)) (plan (closed-unit-plan unit)))
@@ -41,35 +45,60 @@
             (setf (function-source-normalized source) normalized))))))
 
 (defun compile-configured-entry (configuration entry arguments)
-  (multiple-value-bind (body fact)
-      (specialize-known-call configuration entry
-                             (mapcar (lambda (value) (configured-value configuration value)) arguments)
-                             (mapcar #'literal-fact arguments) nil)
-    (when (or (fact-callable fact) (fact-owned-callable fact))
-      (unsupported :configuration-indirect-call
-                   "Configured entry returns an escaping callable value."))
-    (let ((definitions (mapcar #'specialization-source
-                               (nreverse (configuration-emitted configuration)))))
-      ;; An ordinary entry specializes to one named root helper. Its argument
-      ;; list is fixed by the binding recipe and remains stable across rebuilds.
-      (unless (and (consp body) (find (first body) definitions :key #'second :test #'equal))
-        (unsupported :configuration-source "Entry ~S did not produce a named root call." entry))
-      ;; These are already direct specialized calls. Forcing every helper
-      ;; INLINE duplicates shared call graphs (including escalation paths) and
-      ;; can exhaust the host compiler before a bound entry is produced.
-      (dolist (definition definitions) (compile-definition definition))
-      (fdefinition (first body)))))
+  (let* ((unit (configuration-unit configuration))
+         (runtime-params nil)
+         (arg-forms nil)
+         (arg-facts nil))
+    (dolist (value arguments)
+      (if (runtime-arg-p value)
+          (let ((param (gensym "ARG"))
+                (rty (resolve-runtime-arg-type unit (runtime-arg-type value))))
+            (push (cons param rty) runtime-params)
+            (push param arg-forms)
+            (push (make-fact :type rty) arg-facts))
+          (progn
+            (push (configured-value configuration value) arg-forms)
+            (push (literal-fact value) arg-facts))))
+    (setf runtime-params (nreverse runtime-params)
+          arg-forms (nreverse arg-forms)
+          arg-facts (nreverse arg-facts))
+    (multiple-value-bind (body fact)
+        (specialize-known-call configuration entry arg-forms arg-facts nil)
+      (when (or (fact-callable fact) (fact-owned-callable fact))
+        (unsupported :configuration-indirect-call
+                     "Configured entry returns an escaping callable value."))
+      (let ((definitions (mapcar #'specialization-source
+                                 (nreverse (configuration-emitted configuration)))))
+        (dolist (definition definitions) (compile-definition definition))
+        (if (and (null runtime-params)
+                 (consp body)
+                 (find (first body) definitions :key #'second :test #'equal))
+            (values (fdefinition (first body)) nil)
+            (let* ((root-name (configuration-entry configuration))
+                   (params (mapcar #'car runtime-params))
+                   (decls (loop for (p . ty) in runtime-params
+                                unless (member ty '(t nil))
+                                  collect `(type ,ty ,p))))
+              (compile-definition
+               `(defun ,root-name ,params
+                  ,@(when decls (list (cons 'declare decls)))
+                  ,body))
+              (values (fdefinition root-name) t)))))))
 
 (defun compile-configuration-bridge (configuration binding generation)
   (let* ((*configuration* configuration)
          (name (configured-binding-name binding))
-         (arguments (mapcar (lambda (value) (configured-value configuration value))
-                            (configured-binding-arguments binding))))
+         (arguments (configured-binding-arguments binding)))
     ;; Each binding owns its target and captures, even when code is shared.
     ;; This new target is private until publication.
     (setf (fdefinition name) (configured-generation-function generation))
-    (compile-function nil `(lambda () (declare (notinline ,name)) (,name ,@arguments))
-                      :configuration-compilation)))
+    (if (configured-generation-direct-bridge-p generation)
+        (let ((params (loop for a in arguments when (runtime-arg-p a) collect (gensym "ARG"))))
+          (compile-function nil `(lambda ,params (declare (notinline ,name)) (,name ,@params))
+                            :configuration-compilation))
+        (let ((fixed-forms (mapcar (lambda (value) (configured-value configuration value)) arguments)))
+          (compile-function nil `(lambda () (declare (notinline ,name)) (,name ,@fixed-forms))
+                            :configuration-compilation)))))
 
 (defun discard-configuration-package (package)
   (do-symbols (symbol package)
@@ -86,6 +115,10 @@
                          :inferred-roles (configured-binding-inferred-roles binding)
                          :inferred-fields (configured-binding-inferred-fields binding)
                          :vector-roles (configured-binding-vector-roles binding)
+                         :inferred-vector-types (configured-binding-inferred-vector-types binding)
+                         :inferred-mutable-types (configured-binding-inferred-mutable-types binding)
+                         :inferred-vector-slot-types (configured-binding-inferred-vector-slot-types binding)
+                         :reachable-classes (configured-binding-reachable-classes binding)
                          :write-fields write-fields
                          :entry (intern "%IMPLEMENTATION" package)))
          (*configuration* configuration)
@@ -93,12 +126,14 @@
     (unwind-protect
          (progn
            (index-configuration-functions configuration)
-           (let ((function (compile-configured-entry
+           (multiple-value-bind (function direct-bridge-p)
+               (compile-configured-entry
                 configuration (configuration-entry-name unit (configured-binding-entry binding))
-                (configured-binding-arguments binding))))
+                (configured-binding-arguments binding))
              (prog1 (make-configured-generation
                      :package package :function function
-                     :mutations (configuration-mutations configuration))
+                     :mutations (configuration-mutations configuration)
+                     :direct-bridge-p direct-bridge-p)
                (setf success t))))
       (unless success (discard-configuration-package package)))))
 
@@ -132,17 +167,40 @@
                          ls rs (= (length ls) (length rs))
                          (every #'eq ls rs)))))
 
+(defun same-binding-arg-p (a b)
+  (cond ((and (runtime-arg-p a) (runtime-arg-p b))
+         (equal (runtime-arg-type a) (runtime-arg-type b)))
+        ((or (runtime-arg-p a) (runtime-arg-p b)) nil)
+        (t (eq a b))))
+
+(defun same-type-table-p (left right)
+  (and (= (hash-table-count left) (hash-table-count right))
+       (loop for k being the hash-keys of left using (hash-value lv)
+             for rv = (gethash k right)
+             always (and (= (length lv) (length rv))
+                         (every (lambda (x) (member x rv :test #'equal)) lv)))))
+
 (defun same-configured-recipe-p (left right)
   (let ((a (configured-binding-arguments left)) (b (configured-binding-arguments right)))
     (and (equal (configured-binding-entry left) (configured-binding-entry right))
-         (= (length a) (length b)) (every #'eq a b)
+         (= (length a) (length b)) (every #'same-binding-arg-p a b)
          (same-configuration-roles-p (configured-binding-roles left) (configured-binding-roles right))
          (same-configuration-roles-p (configured-binding-inferred-roles left)
                                      (configured-binding-inferred-roles right))
          (same-vector-roles-p (configured-binding-vector-roles left)
                               (configured-binding-vector-roles right)
                               (configured-binding-vector-snapshots left)
-                              (configured-binding-vector-snapshots right)))))
+                              (configured-binding-vector-snapshots right))
+         (same-type-table-p (configured-binding-inferred-vector-types left)
+                            (configured-binding-inferred-vector-types right))
+         (same-type-table-p (configured-binding-inferred-mutable-types left)
+                            (configured-binding-inferred-mutable-types right))
+         (same-type-table-p (configured-binding-inferred-vector-slot-types left)
+                            (configured-binding-inferred-vector-slot-types right))
+         (= (length (configured-binding-reachable-classes left))
+            (length (configured-binding-reachable-classes right)))
+         (every (lambda (c) (member c (configured-binding-reachable-classes right) :test #'eq))
+                (configured-binding-reachable-classes left)))))
 
 (defun reusable-configuration-generation (unit binding changed)
   ;; Live implementations already reflect every published seal affecting them.
@@ -223,7 +281,11 @@ function is host-local and has no independent configured-image export."
                    :inferred-roles (configuration-inferred-roles configuration)
                    :inferred-fields (configuration-inferred-fields configuration)
                    :vector-roles (configuration-vector-roles configuration)
-                   :vector-snapshots (snapshot-vector-roles (configuration-vector-roles configuration))))
+                   :vector-snapshots (snapshot-vector-roles (configuration-vector-roles configuration))
+                   :inferred-vector-types (configuration-inferred-vector-types configuration)
+                   :inferred-mutable-types (configuration-inferred-mutable-types configuration)
+                   :inferred-vector-slot-types (configuration-inferred-vector-slot-types configuration)
+                   :reachable-classes (configuration-reachable-classes configuration)))
          (generations nil) (compiled nil) (staged nil) (success nil))
     (unwind-protect
          (progn

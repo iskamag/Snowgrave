@@ -24,6 +24,7 @@
     (dotimes-unroll-and-values-tests)
     (auto-inferred-roles-tests)
     (capture-scoped-nonlinear-tests)
+    (static-clos-upgrades-tests)
     (configured-accessor-tests)
     (portable-source-tests)
     (declaim-and-destructuring-tests)

@@ -190,69 +190,256 @@
                   (unless (member kind '(:any :other)) (push expected excluded))))))
     (nreverse result)))
 
+(defun record-type-predicate-form (configuration type var)
+  (let ((layout (find type (unit-plan-layouts (configuration-plan configuration))
+                      :key #'class-description-type :test #'eq)))
+    (cond (layout `(,(class-description-predicate layout) ,var))
+          ((eq type 'null) `(null ,var))
+          ((eq type t) t)
+          (t `(typep ,var ',type)))))
+
+(defun dispatch-cut-predicate-form (configuration cut var)
+  (let ((kind (dispatch-domain-kind cut))
+        (expected (dispatch-domain-type cut)))
+    (cond ((eq kind :record) (record-type-predicate-form configuration expected var))
+          ((member kind '(:struct :native))
+           (let ((base (if (eq expected 'null) `(null ,var) `(typep ,var ',expected))))
+             (if (dispatch-domain-excluded cut)
+                 `(and ,base
+                       ,@(mapcar (lambda (ex) `(not (typep ,var ',ex)))
+                                 (dispatch-domain-excluded cut)))
+                 base)))
+          ((member kind '(:any :other)) t)
+          ((eq expected 'null) `(null ,var))
+          (t `(typep ,var ',expected)))))
+
+(defun fact-candidate-concrete-types (configuration fact &optional axis)
+  "Return concrete closed record types observed or reachable for FACT, filtered by FACT-TYPE and AXIS."
+  (let ((ftype (fact-type fact)))
+    (flet ((compatible-p (ty)
+             (multiple-value-bind (disjoint certain)
+                 (ignore-errors (subtypep `(and ,ftype ,ty) nil))
+               (not (and certain disjoint))))
+           (axis-record-p (ty)
+             (or (null axis)
+                 (some (lambda (cut)
+                         (and (eq (dispatch-domain-kind cut) :record)
+                              (eq (dispatch-domain-type cut) ty)))
+                       axis))))
+      (let ((obs (remove-if-not #'compatible-p (fact-observed-types fact))))
+        (when obs
+          (return-from fact-candidate-concrete-types obs)))
+      (let ((reach (remove-if-not (lambda (ty) (and (compatible-p ty) (axis-record-p ty)))
+                                  (configuration-reachable-classes configuration))))
+        (when reach
+          (return-from fact-candidate-concrete-types reach)))
+      nil)))
+
+(defun fact-narrowed-to-type (fact new-type)
+  (let ((next (copy-immutable-fact fact)))
+    (setf (fact-type next) new-type
+          (fact-known next) nil
+          (fact-value next) nil
+          (fact-role-values next) nil
+          (fact-observed-types next) nil)
+    next))
+
+(defun generic-cold-fallback-form (configuration plan arguments facts)
+  "Emit a sound cold fallback for PLAN. If any argument carries a downward closure
+(whose runtime placeholder is NIL), fail cleanly instead of passing NIL to an
+unspecialized generic; otherwise audit escaping callables and call PLAN."
+  (if (some #'downward-closure-fact-p facts)
+      `(error "Configured generic ~S received an unspecialized runtime argument type."
+              ',(generic-plan-source plan))
+      (progn
+        (dolist (f facts)
+          (audit-callable-transfer configuration f (generic-plan-source plan)))
+        (let ((gname (generic-plan-name plan)))
+          (if (consp gname) `(funcall #',gname ,@arguments) `(,gname ,@arguments))))))
+
 (defun specialize-generic-call (configuration plan arguments facts environment)
   (let* ((required (generic-plan-required plan)) (supplied (- (length arguments) required))
+         (variable-tail (generic-plan-variable-tail plan))
+         (axes (generic-plan-axes plan))
+         (axis-coords nil)
          (indices '(0)))
-    (cond
-      ((generic-plan-variable-tail plan)
-       (when (< supplied 0)
-         (unsupported :configuration-arity "Too few arguments for configured generic ~S." (generic-plan-source plan)))
-       (loop for axis in (generic-plan-axes plan) for fact in facts
-             for exact = (when (and (fact-known fact) (typep (fact-value fact) 'structure-object))
-                           (type-of (fact-value fact)))
-             do (setf indices (loop for prefix in indices append
-                               (loop for coordinate in (configured-axis-indices axis (fact-type fact) exact)
-                                     collect (+ (* prefix (length axis)) coordinate)))))
-       (let* ((clauses (remove-duplicates
-                        (mapcar (lambda (index)
-                                  (find-if (lambda (clause) (member index (generic-clause-indices clause)))
-                                           (generic-plan-clauses plan)))
-                                indices)))
-              (clause (first clauses)))
-         (unless (and clause (= (length clauses) 1))
-           (unsupported :configuration-dispatch "Unresolved method selection for ~S with ~S."
-                        (generic-plan-source plan) (mapcar #'fact-type facts)))
-         (unless (generic-clause-direct-body clause)
-           (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix."
-                        (generic-plan-source plan)))
-         (let ((temporaries (loop repeat (length arguments) collect (gensym "ACTUAL"))))
-           (multiple-value-bind (body fact)
-               (let ((*direct-forward-args* temporaries)
-                     (*direct-forward-facts* facts))
-                 (specialize-form configuration
-                                  (canonical-source (cons 'progn (generic-clause-direct-body clause)))
-                                  environment))
-             (values `(let ,(mapcar #'list temporaries arguments)
-                        ,@(when temporaries `((declare (ignorable ,@temporaries))))
-                        ,body)
-                     fact)))))
-      (t
-       (unless (<= 0 supplied (generic-plan-optional plan))
-         (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix." (generic-plan-source plan)))
-       (loop for axis in (generic-plan-axes plan) for fact in facts
-             for exact = (when (and (fact-known fact) (typep (fact-value fact) 'structure-object))
-                           (type-of (fact-value fact)))
-             do (setf indices (loop for prefix in indices append
-                               (loop for coordinate in (configured-axis-indices axis (fact-type fact) exact)
-                                     collect (+ (* prefix (length axis)) coordinate)))))
-       (let* ((clauses (remove-duplicates
-                        (mapcar (lambda (index)
-                                  (find-if (lambda (clause) (member index (generic-clause-indices clause))) (generic-plan-clauses plan))) indices)))
-              (clause (first clauses)))
-         (unless (and clause (= (length clauses) 1))
-           (unsupported :configuration-dispatch "Unresolved method selection for ~S with ~S."
-                        (generic-plan-source plan) (mapcar #'fact-type facts)))
-         (specialize-lambda-call
-          configuration
-          (list (append (generic-plan-arguments plan)
-                        (when (generic-plan-optional-count plan) (list (generic-plan-optional-count plan)))
-                        (list (generic-plan-overflow plan)))
-                (canonical-source (cons 'progn (generic-clause-body clause))))
-          (append arguments (make-list (- (+ required (generic-plan-optional plan)) (length arguments)))
-                  (when (generic-plan-optional-count plan) (list supplied)) (list nil))
-          (append facts (loop repeat (- (+ required (generic-plan-optional plan)) (length facts)) collect (literal-fact nil))
-                  (when (generic-plan-optional-count plan) (list (literal-fact supplied))) (list (literal-fact nil)))
-          environment))))))
+    (if variable-tail
+        (when (< supplied 0)
+          (unsupported :configuration-arity "Too few arguments for configured generic ~S." (generic-plan-source plan)))
+        (unless (<= 0 supplied (generic-plan-optional plan))
+          (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix." (generic-plan-source plan))))
+    (loop for axis in axes for fact in facts
+          for exact = (when (and (fact-known fact) (typep (fact-value fact) 'structure-object))
+                        (type-of (fact-value fact)))
+          for coords = (configured-axis-indices axis (fact-type fact) exact)
+          do (push coords axis-coords)
+             (setf indices (loop for prefix in indices append
+                             (loop for coordinate in coords
+                                   collect (+ (* prefix (length axis)) coordinate)))))
+    (setf axis-coords (nreverse axis-coords))
+    (let* ((clauses (remove-duplicates
+                     (mapcar (lambda (index)
+                               (find-if (lambda (clause) (member index (generic-clause-indices clause)))
+                                        (generic-plan-clauses plan)))
+                             indices)))
+           (clause (first clauses)))
+      ;; Statically proved no-applicable-method: delegate to closed generic's error path.
+      (when (every #'null clauses)
+        (return-from specialize-generic-call
+          (values (generic-cold-fallback-form configuration plan arguments facts)
+                  (make-fact))))
+      (when (and clause (= (length clauses) 1))
+        (return-from specialize-generic-call
+          (if variable-tail
+              (progn
+                (unless (generic-clause-direct-body clause)
+                  (unsupported :configuration-variable-tail "Configured generic ~S needs a bounded argument prefix."
+                               (generic-plan-source plan)))
+                (let ((temporaries (loop repeat (length arguments) collect (gensym "ACTUAL"))))
+                  (multiple-value-bind (body fact)
+                      (let ((*direct-forward-args* temporaries)
+                            (*direct-forward-facts* facts))
+                        (specialize-form configuration
+                                         (canonical-source (cons 'progn (generic-clause-direct-body clause)))
+                                         environment))
+                    (values `(let ,(mapcar #'list temporaries arguments)
+                               ,@(when temporaries `((declare (ignorable ,@temporaries))))
+                               ,body)
+                            fact))))
+              (specialize-lambda-call
+               configuration
+               (list (append (generic-plan-arguments plan)
+                             (when (generic-plan-optional-count plan) (list (generic-plan-optional-count plan)))
+                             (list (generic-plan-overflow plan)))
+                     (canonical-source (cons 'progn (generic-clause-body clause))))
+               (append arguments (make-list (- (+ required (generic-plan-optional plan)) (length arguments)))
+                       (when (generic-plan-optional-count plan) (list supplied)) (list nil))
+               (append facts (loop repeat (- (+ required (generic-plan-optional plan)) (length facts)) collect (literal-fact nil))
+                       (when (generic-plan-optional-count plan) (list (literal-fact supplied))) (list (literal-fact nil)))
+               environment))))
+      ;; Multi-clause resolution: split on the first ambiguous axis using observed/reachable
+      ;; concrete types (with cold fallback) or exhaustive inline decision tree (<= 8 cuts).
+      (let ((split-pos (position-if (lambda (coords) (> (length coords) 1)) axis-coords)))
+        (when split-pos
+          (let* ((axis (nth split-pos axes))
+                 (coords (nth split-pos axis-coords))
+                 (split-fact (nth split-pos facts))
+                 (cands (fact-candidate-concrete-types configuration split-fact axis))
+                 (temporaries (loop repeat (length arguments) collect (gensym "ARG")))
+                 (temp-var (nth split-pos temporaries)))
+            (flet ((specialize-for-type (ty)
+                     (let ((sub-facts (copy-list facts)))
+                       (setf (nth split-pos sub-facts) (fact-narrowed-to-type split-fact ty))
+                       (specialize-generic-call configuration plan temporaries sub-facts environment))))
+              ;; 1. Observed / reachable concrete class fast-path (1..8 classes) + cold fallback
+              (when (and cands (<= (length cands) 8))
+                (let* ((ftype (fact-type split-fact))
+                       (cand-union (if (rest cands) (cons 'or cands) (first cands)))
+                       (exhaustive-p
+                         (and (not (eq ftype t))
+                              (multiple-value-bind (sub certain)
+                                  (ignore-errors (subtypep ftype cand-union))
+                                (and certain sub))))
+                       (arms nil)
+                       (branch-facts nil))
+                  (dolist (ty cands)
+                    (multiple-value-bind (bbody bfact) (specialize-for-type ty)
+                      (push (list (record-type-predicate-form configuration ty temp-var) bbody) arms)
+                      (push bfact branch-facts)))
+                  (setf arms (nreverse arms)
+                        branch-facts (nreverse branch-facts))
+                  (let* ((joined (reduce (lambda (a b) (fact-union configuration a b)) branch-facts))
+                         (fallback-call (unless exhaustive-p
+                                          (generic-cold-fallback-form configuration plan temporaries facts)))
+                         (cond-form
+                           `(let ,(mapcar #'list temporaries arguments)
+                              (declare (ignorable ,@temporaries))
+                              (cond ,@arms
+                                    ,@(unless exhaustive-p `((t ,fallback-call))))))
+                         (result-fact
+                           (if exhaustive-p
+                               joined
+                               (let ((obs (remove-duplicates
+                                           (loop for bf in branch-facts
+                                                 append (or (fact-observed-types bf)
+                                                            (when (find (fact-type bf)
+                                                                        (unit-plan-layouts (configuration-plan configuration))
+                                                                        :key #'class-description-type :test #'eq)
+                                                              (list (fact-type bf)))))
+                                           :test #'equal)))
+                                 (make-fact :type t :observed-types obs)))))
+                    (return-from specialize-generic-call (values cond-form result-fact)))))
+              ;; 2. Exhaustive small-union inline specialization (<= 8 matching axis cuts)
+              (when (<= (length coords) 8)
+                (let ((arms nil) (branch-facts nil) (has-default nil))
+                  (dolist (coord coords)
+                    (let* ((cut (nth coord axis))
+                           (kind (dispatch-domain-kind cut))
+                           (cut-type (cond ((member kind '(:any :other)) (fact-type split-fact))
+                                           ((dispatch-domain-excluded cut)
+                                            `(and ,(dispatch-domain-type cut)
+                                                  (not (or ,@(dispatch-domain-excluded cut)))))
+                                           (t (dispatch-domain-type cut))))
+                           (pred (dispatch-cut-predicate-form configuration cut temp-var)))
+                      (when (eq pred t) (setf has-default t))
+                      ;; Specialize directly into the cut's clause!
+                      (let* ((sub-facts (copy-list facts))
+                             (narrowed (fact-narrowed-to-type split-fact cut-type)))
+                        (setf (nth split-pos sub-facts) narrowed)
+                        (multiple-value-bind (bbody bfact)
+                            (if (member kind '(:any :other))
+                                ;; For :any/:other, select the clause matching this exact coordinate
+                                (let* ((other-indices
+                                         (let ((acc '(0)))
+                                           (loop for ax in axes for ax-i from 0
+                                                 for cs = (if (= ax-i split-pos) (list coord) (nth ax-i axis-coords))
+                                                 do (setf acc (loop for p in acc append
+                                                                (loop for c in cs collect (+ (* p (length ax)) c)))))
+                                           acc))
+                                       (other-clauses
+                                         (remove-duplicates
+                                          (mapcar (lambda (idx)
+                                                    (find-if (lambda (cl) (member idx (generic-clause-indices cl)))
+                                                             (generic-plan-clauses plan)))
+                                                  other-indices))))
+                                  (if (and (first other-clauses) (= (length other-clauses) 1))
+                                      (let ((cl (first other-clauses)))
+                                        (if variable-tail
+                                            (let ((*direct-forward-args* temporaries)
+                                                  (*direct-forward-facts* sub-facts))
+                                              (specialize-form configuration
+                                                               (canonical-source (cons 'progn (generic-clause-direct-body cl)))
+                                                               environment))
+                                            (specialize-lambda-call
+                                             configuration
+                                             (list (append (generic-plan-arguments plan)
+                                                           (when (generic-plan-optional-count plan) (list (generic-plan-optional-count plan)))
+                                                           (list (generic-plan-overflow plan)))
+                                                   (canonical-source (cons 'progn (generic-clause-body cl))))
+                                             (append temporaries (make-list (- (+ required (generic-plan-optional plan)) (length temporaries)))
+                                                     (when (generic-plan-optional-count plan) (list supplied)) (list nil))
+                                             (append sub-facts (loop repeat (- (+ required (generic-plan-optional plan)) (length sub-facts)) collect (literal-fact nil))
+                                                     (when (generic-plan-optional-count plan) (list (literal-fact supplied))) (list (literal-fact nil)))
+                                             environment)))
+                                      (values (generic-cold-fallback-form configuration plan temporaries sub-facts)
+                                              (make-fact))))
+                                (specialize-generic-call configuration plan temporaries sub-facts environment))
+                          (push (list pred bbody) arms)
+                          (push bfact branch-facts)))))
+                  (setf arms (nreverse arms)
+                        branch-facts (nreverse branch-facts))
+                  (let ((joined (reduce (lambda (a b) (fact-union configuration a b)) branch-facts))
+                        (fallback-call (unless has-default
+                                         (generic-cold-fallback-form configuration plan temporaries facts))))
+                    (return-from specialize-generic-call
+                      (values `(let ,(mapcar #'list temporaries arguments)
+                                 (declare (ignorable ,@temporaries))
+                                 (cond ,@arms
+                                       ,@(unless has-default `((t ,fallback-call)))))
+                              (if has-default joined (make-fact)))))))))))
+      ;; Wide abstract/dead branch (> 8 cuts, no observed/reachable subclass): emit cold fallback.
+      (values (generic-cold-fallback-form configuration plan arguments facts)
+              (make-fact)))))
 
 (defun resolve-slot-role-rows (configuration field row receiver operation)
   "Resolve applicable role rows for FIELD on RECEIVER.
@@ -311,12 +498,78 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
 
 (defun specialize-slot-call (configuration plan arguments facts environment)
   (let* ((object-index (if (eq (slot-plan-operation plan) :write) 1 0))
-         (type (fact-type (nth object-index facts)))
+         (receiver (nth object-index facts))
+         (type (fact-type receiver))
          (cases (slot-plan-cases plan))
          (row (find-if (lambda (row) (subtypep type (slot-case-type row))) cases))
          (unique (and (null row) (= (length cases) 1))))
     (unless (or row unique)
-      (unsupported :configuration-dispatch "Unresolved physical slot ~S on ~S." (slot-plan-slot plan) type))
+      ;; Multi-row physical slot resolution via observed/reachable classes or small inline union.
+      (let* ((matching-rows
+               (loop for c in cases
+                     unless (multiple-value-bind (disjoint certain)
+                                (ignore-errors (subtypep `(and ,type ,(slot-case-type c)) nil))
+                              (and certain disjoint))
+                       collect c))
+             (cands (fact-candidate-concrete-types configuration receiver))
+             (cand-rows
+               (when cands
+                 (remove-duplicates
+                  (loop for ty in cands
+                        for r = (find-if (lambda (c) (subtypep ty (slot-case-type c))) cases)
+                        when r collect r))))
+             (chosen (cond ((and cand-rows (<= (length cand-rows) 8)) cand-rows)
+                           ((and matching-rows (<= (length matching-rows) 8)) matching-rows)
+                           (t nil))))
+        (when chosen
+          (let* ((exhaustive-p (and (null (set-difference matching-rows chosen))
+                                    (not (eq type t))
+                                    (subtypep type
+                                              (if (null (rest chosen))
+                                                  (slot-case-type (first chosen))
+                                                  `(or ,@(mapcar #'slot-case-type chosen))))))
+                 (temporaries (loop repeat (length arguments) collect (gensym "SARG")))
+                 (obj-var (nth object-index temporaries))
+                 (arms nil)
+                 (branch-facts nil))
+            (dolist (c chosen)
+              (let ((sub-facts (copy-list facts)))
+                (setf (nth object-index sub-facts)
+                      (fact-narrowed-to-type receiver (slot-case-type c)))
+                (multiple-value-bind (bbody bfact)
+                    (specialize-slot-call configuration plan temporaries sub-facts environment)
+                  (push (list `(,(slot-case-predicate c) ,obj-var) bbody) arms)
+                  (push bfact branch-facts))))
+            (setf arms (nreverse arms)
+                  branch-facts (nreverse branch-facts))
+            (let* ((joined (reduce (lambda (a b) (fact-union configuration a b)) branch-facts))
+                   (sname (slot-plan-name plan))
+                   (fallback (if (consp sname) `(funcall #',sname ,@temporaries) `(,sname ,@temporaries)))
+                   (result-fact
+                     (if exhaustive-p
+                         joined
+                         (let ((obs (remove-duplicates
+                                     (loop for bf in branch-facts
+                                           append (or (fact-observed-types bf)
+                                                      (when (find (fact-type bf)
+                                                                  (unit-plan-layouts (configuration-plan configuration))
+                                                                  :key #'class-description-type :test #'eq)
+                                                        (list (fact-type bf)))))
+                                     :test #'equal)))
+                           (make-fact :type (if (eq (slot-plan-operation plan) :write) (fact-type (first facts)) t)
+                                      :observed-types obs)))))
+              (return-from specialize-slot-call
+                (values `(let ,(mapcar #'list temporaries arguments)
+                           (declare (ignorable ,@temporaries))
+                           (cond ,@arms
+                                 ,@(unless exhaustive-p `((t ,fallback)))))
+                        result-fact))))))
+      ;; Wide abstract/dead branch (> 8 rows, no observed/reachable subclass): emit cold fallback.
+      (dolist (f facts) (audit-callable-transfer configuration f (slot-plan-slot plan)))
+      (let ((sname (slot-plan-name plan)))
+        (return-from specialize-slot-call
+          (values (if (consp sname) `(funcall #',sname ,@arguments) `(,sname ,@arguments))
+                  (make-fact :type (if (eq (slot-plan-operation plan) :write) (fact-type (first facts)) t))))))
     (setf row (or row (first cases)))
     ;; Raw operations still depend on future publications of this field.
     ;; This includes mutations inside any materialized effective-method body.
@@ -324,8 +577,7 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
       (audit-callable-transfer configuration (first facts) 'slot-write))
     (when (member (slot-plan-operation plan) '(:write :unbind))
       (record-configuration-mutation configuration (slot-case-field row) (nth object-index facts)))
-    (let* ((receiver (nth object-index facts))
-           (bound-acc (slot-case-bound-accessor row))
+    (let* ((bound-acc (slot-case-bound-accessor row))
            (bound-proven-p
              (and (slot-case-never-unbound-p row)
                   (or (null bound-acc)
@@ -346,6 +598,8 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
                                            (fact-value receiver) (fact-known receiver)
                                            bound-proven-p))
                (values (remove-duplicates (loop for r in roles append (copy-list (cdr r)))))
+               (obs-types (gethash (slot-case-field row) (configuration-inferred-mutable-types configuration)))
+               (obs-vec-types (gethash (slot-case-field row) (configuration-inferred-vector-slot-types configuration)))
                (result (case (slot-plan-operation plan)
                          (:read (cond ((null roles)
                                        (let ((type (cond ((not (eq (slot-case-value-type row) t))
@@ -354,13 +608,16 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
                                                                (not (eq (slot-case-declared-type row) t)))
                                                           (slot-case-declared-type row))
                                                          (t t))))
-                                         (make-fact :type type)))
+                                         (make-fact :type type
+                                                    :observed-types obs-types
+                                                    :observed-vector-types obs-vec-types)))
                                       ((eq role-mode :inferred-vector)
                                        (let ((types (remove-duplicates
                                                      (mapcar #'generalized-role-type values)
                                                      :test #'equal)))
                                          (make-fact :type (if (null (rest types)) (first types) (cons 'or types))
-                                                    :vector-role-values (remove nil values))))
+                                                    :vector-role-values (remove nil values)
+                                                    :observed-vector-types obs-vec-types)))
                                       ;; A singleton role is an identity guarantee,
                                       ;; unlike an ordinary mutable field's value.
                                       ((null (rest values)) (literal-fact (first values)))
@@ -368,7 +625,8 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
                                                        (mapcar #'generalized-role-type values)
                                                        :test #'equal)))
                                            (make-fact :type (if (null (rest types)) (first types) (cons 'or types))
-                                                      :role-values values)))))
+                                                      :role-values values
+                                                      :observed-vector-types obs-vec-types)))))
                          (:write (first facts))
                          (:unbind (nth object-index facts))
                          (otherwise (make-fact :type 'boolean)))))
@@ -512,6 +770,17 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
                            (error "Component vector element is outside sealed component types."))
                          (the ,result-type ,elem))
                       (make-fact :type result-type :vector-role-values elem-instances)))))))
+    (when (and (member name '(svref aref)) (= (length facts) 2))
+      (let ((obs-vtypes
+              (or (fact-observed-vector-types (first facts))
+                  (and (fact-known (first facts))
+                       (simple-vector-p (fact-value (first facts)))
+                       (gethash (fact-value (first facts))
+                                (configuration-inferred-vector-types configuration))))))
+        (when obs-vtypes
+          (return-from specialize-native-call
+            (values (cons name arguments)
+                    (make-fact :type t :observed-types obs-vtypes))))))
     (when (and (member name '(= /= < <= > >= + - 1+ 1-))
                (consp facts)
                (every (lambda (f) (and (fact-known f) (integerp (fact-value f)))) facts))
@@ -539,6 +808,38 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
                      (if elem (make-fact :type elem) (make-fact))))
                   (t (make-fact))))))
 
+(defun specialize-construction-call (configuration name arguments facts)
+  (dolist (f facts)
+    (audit-callable-transfer configuration f name))
+  (let* ((plan (configuration-plan configuration))
+         (layouts (unit-plan-layouts plan))
+         (alloc-layout (find name layouts :key #'class-description-allocator :test #'eq))
+         (ctor-layout (unless alloc-layout
+                        (find name layouts :key #'class-description-constructor :test #'eq))))
+    (cond
+      (alloc-layout
+       (values (cons name arguments)
+               (make-fact :type (class-description-type alloc-layout))))
+      (ctor-layout
+       (values (cons name arguments)
+               (make-fact :type (class-description-type ctor-layout))))
+      ;; Closed MAKE-INSTANCE: dispatch directly to the class constructor when class name is known,
+      ;; preserving any side effects in the class-designator expression!
+      ((and (consp facts) (fact-known (first facts)) (symbolp (fact-value (first facts))))
+       (let ((target (find (fact-value (first facts)) layouts :key #'class-description-name :test #'eq)))
+         (if target
+             (multiple-value-bind (body fact)
+                 (specialize-construction-call configuration (class-description-constructor target)
+                                               (rest arguments) (rest facts))
+               (let ((class-arg (first arguments)))
+                 (values (if (or (atom class-arg) (eq (first class-arg) 'quote))
+                             body
+                             `(progn ,class-arg ,body))
+                         fact)))
+             (values (cons name arguments) (make-fact)))))
+      (t
+       (values (cons name arguments) (make-fact))))))
+
 (defun specialize-known-call (configuration name arguments facts environment)
   (let* ((environment (or environment (make-lexical-facts)))
          (plan (configuration-plan configuration))
@@ -552,7 +853,7 @@ Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-V
                 (eq name (unit-plan-record-typep-op plan)))
            (specialize-record-typep-call configuration name arguments facts))
           ((member name (unit-plan-construction-functions plan) :test #'equal)
-           (unsupported :configuration-allocation "Configured entry reaches component construction ~S." name))
+           (specialize-construction-call configuration name arguments facts))
           ((and (gethash name (configuration-functions configuration))
                 (not (member name (unit-plan-slow-paths plan) :test #'equal)))
            (specialize-owned-call configuration name arguments facts))

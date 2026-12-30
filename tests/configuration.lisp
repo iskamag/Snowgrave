@@ -40,9 +40,15 @@
         (check (= 4 (funcall two)) "Second configured method was not selected")
         (check (= 5 (funcall one)) "Later configuration changed an earlier entry")
         (check (= 7 (funcall two)) "Native data did not remain mutable")
-        (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-          (snowgrave:bind-entry unit (find-symbol "RUN" package) (list first))
-          "Missing configuration facts did not reject residual dispatch")
+        (let* ((fresh (funcall (entry "CONSTRUCT") t))
+               (alt (funcall (entry "COMPONENT") (funcall (entry "CONSTRUCT") nil)))
+               (auto-mut (snowgrave:bind-entry unit (find-symbol "RUN" package) (list fresh))))
+          (snowgrave:call-with-poisoned-selectors
+           unit
+           (lambda ()
+             (check (= 3 (funcall auto-mut)) "Auto-specialized entry without :ROLES failed under poisoned selectors")))
+          (funcall (entry "REPLACE-COMPONENT") fresh alt)
+          (check (= 4 (funcall auto-mut)) "Auto-specialized entry did not respect mutable slot update"))
         (check-signals (snowgrave:snowgrave-error :configuration-indirect-call)
           (snowgrave:bind-entry unit (find-symbol "CALLBACK" package)
                                 (list (funcall (entry "MAKE-CALLBACK") (lambda () 17))))
@@ -192,9 +198,9 @@
       (check (eq (handler-case (funcall base root) (error (condition) (type-of condition)))
                  (handler-case (funcall bound) (error (condition) (type-of condition))))
              "Configured slot failure changed the condition type")
-      (check-signals (snowgrave:snowgrave-error :configuration-allocation)
-        (snowgrave:bind-entry unit (find-symbol "CONSTRUCT" package) nil)
-        "Configured entry admitted new components")
+      (let* ((ctor-bound (snowgrave:bind-entry unit (find-symbol "CONSTRUCT" package) nil))
+             (built (snowgrave:call-with-poisoned-selectors unit ctor-bound)))
+        (check (= 1 (funcall base built)) "Configured MAKE-INSTANCE returned invalid object"))
       (check (eq make-instance (fdefinition 'make-instance)) "Binding changed CL:MAKE-INSTANCE"))))
 
 (defun configuration-contour-tests ()
@@ -208,18 +214,26 @@
                        (defun named-call (n) (apply-one #'add-one n))
                        (defun entry (data)
                          (let ((value (aref data 0)))
-                           (values (locally (declare (type integer value)) (classify value))
+                           (values (if (integerp value)
+                                       (locally (declare (type integer value)) (classify value))
+                                       :non-int)
                                    (classify value)))))"
                     "(entry named-call)" "((entry (vector)) (named-call (integer)))" "(classify)" :universe "(integer symbol)")
     (compare-entry unit package "ENTRY" (list (vector 7)) '((:integer :integer) nil))
     (compare-entry unit package "NAMED-CALL" '(7) '((8) nil))
     (check (= 8 (funcall (snowgrave:bind-entry unit (find-symbol "NAMED-CALL" package) '(7))))
            "Known owned callable lost its specialization identity")
-    ;; The local declaration cannot justify specializing the later call. DATA is
-    ;; borrowed mutable storage, so its sampled element supplies no lasting fact.
-    (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-      (snowgrave:bind-entry unit (find-symbol "ENTRY" package) (list (vector 7)))
-      "Local type declarations escaped their lexical contour")))
+    (let* ((vec (vector 7))
+           (b (snowgrave:bind-entry unit (find-symbol "ENTRY" package) (list vec))))
+      (snowgrave:call-with-poisoned-selectors
+       unit
+       (lambda ()
+         (check (equal '(:integer :integer) (multiple-value-list (funcall b)))
+                "Contour entry failed on integer")
+         ;; Mutate element to symbol: local declaration must NOT escape its contour!
+         (setf (aref vec 0) 'ok)
+         (check (equal '(:non-int :symbol) (multiple-value-list (funcall b)))
+                "Local type declaration escaped its contour when element changed"))))))
 
 (defun configuration-shared-helper-tests ()
   ;; Two branches share the same next helper at each level. Runtime follows
@@ -361,15 +375,19 @@
         (check-signals (snowgrave:snowgrave-error :configuration-lambda-list)
           (snowgrave:bind-entry unit (sym "CALL-KEY-DYNAMIC") (list pool (vector :delta)))
           "Dynamic keyword name passed configured &KEY specialization")
-        (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-          (snowgrave:bind-entry unit (sym "LOOP-MUTATION-UNSAFE") (list pool))
-          "TAGBODY-mutated variable retained a pre-loop type fact")
-        (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-          (snowgrave:bind-entry unit (sym "TAG-DOMINANCE-UNSAFE") (list :not-a-packet (vector t)))
-          "Guard before a TAGBODY label leaked past the label")
-        (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-          (snowgrave:bind-entry unit (sym "UNSTABLE-SLOT-READ") (list pool))
-          "Slot with SLOT-MAKUNBOUND was treated as always-bound"))))
+        ;; Soundness checks: tagbody mutations, tagbody labels, and unboundable slots must match unconfigured semantics!
+        (dolist (case (list (list "LOOP-MUTATION-UNSAFE" (list pool) "TAGBODY-mutated variable retained a pre-loop type fact")
+                            (list "TAG-DOMINANCE-UNSAFE" (list :not-a-packet (vector t)) "Guard before a TAGBODY label leaked past the label")
+                            (list "UNSTABLE-SLOT-READ" (list pool) "Slot with SLOT-MAKUNBOUND was treated as always-bound")))
+          (let* ((fn-name (sym (first case)))
+                 (args (second case))
+                 (base-fn (snowgrave:unit-function unit fn-name))
+                 (bound-fn (snowgrave:bind-entry unit fn-name args)))
+            (check (equal (handler-case (list :ok (apply base-fn args))
+                            (error (c) (list :err (type-of c))))
+                          (handler-case (list :ok (funcall bound-fn))
+                            (error (c) (list :err (type-of c)))))
+                   "~A" (third case)))))))
   (configuration-flow-soundness-tests))
 
 (defvar *flow-test-external-special* nil)
@@ -479,7 +497,7 @@
             (b-bar (funcall (uf "MAKE-BOX") :bar t))
             (f-obj (funcall (uf "MK-FOO")))
             (b-obj (funcall (uf "MK-BAR"))))
-        ;; Every soundness trap where X can still be FOO or BAR must reject residual dispatch
+        ;; Every soundness trap where X can still be FOO or BAR must match unconfigured semantics
         ;; rather than miscompiling to the wrong method!
         (dolist (case (list (list "D1-UNWIND" (list b-foo) "UNWIND-PROTECT leaked diverging guard")
                             (list "D2-HANDLER" (list b-foo) "HANDLER-CASE leaked diverging guard")
@@ -490,9 +508,15 @@
                             (list "FLET-CAPTURES-LINEAR" (list f-obj b-obj) "FLET retained stale linear variable fact")
                             (list "RESTART-KEY-CLAUSE" (list b-obj f-obj) "RESTART-CASE ((:k a)) leaked outer var")
                             (list "EXT-SPECIAL-NARROW" (list b-obj f-obj) "Free external special was flow-narrowed")))
-          (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-            (snowgrave:bind-entry unit (sym (first case)) (second case))
-            "~A" (third case)))
+          (let* ((fn-name (sym (first case)))
+                 (args (second case))
+                 (base-fn (uf (first case)))
+                 (bound-fn (snowgrave:bind-entry unit fn-name args)))
+            (check (equal (handler-case (list :ok (apply base-fn args))
+                            (error (c) (list :err (type-of c))))
+                          (handler-case (list :ok (funcall bound-fn))
+                            (error (c) (list :err (type-of c)))))
+                   "~A" (third case))))
         ;; Positive soundness fixes:
         (let ((b-par (snowgrave:bind-entry unit (sym "PARALLEL-LET-SETQ") (list f-obj b-obj)))
               (b-chk (snowgrave:bind-entry unit (sym "CHECK-TYPE-MUTATES") '(5)))
@@ -560,9 +584,13 @@
            (roles (fixture-read package "((holder vec))"))
            (bound (snowgrave:bind-entry unit (find-symbol "SCAN-OK" package) (list h 2) :roles roles)))
       (check (eq t (funcall bound)) "LOOP-local SETQ + (AND X ...) failed to specialize")
-      (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-        (snowgrave:bind-entry unit (find-symbol "SCAN-CLOBBER" package) (list h 1) :roles roles)
-        "Closure clobbering loop variable failed to widen :nonlinear fact")))
+      (let* ((clob-base (snowgrave:unit-function unit (find-symbol "SCAN-CLOBBER" package)))
+             (clob-bound (snowgrave:bind-entry unit (find-symbol "SCAN-CLOBBER" package) (list h 1) :roles roles)))
+        (check (equal (handler-case (list :ok (funcall clob-base h 1))
+                        (error (c) (list :err (type-of c))))
+                      (handler-case (list :ok (funcall clob-bound))
+                        (error (c) (list :err (type-of c)))))
+               "Closure clobbering loop variable miscompiled :nonlinear fact"))))
   ;; Configured &KEY generics (with :before/:after/:around, CALL-NEXT-METHOD, and key validation)
   (multiple-value-bind (unit package)
       (make-fixture
@@ -1242,13 +1270,16 @@ and compile-time TYPEP constant folding."
            ;; i=0: p=a(3, score 13>0) acc+=3, p=b(7); i=1: p=b(7, score 17>0) acc+=3, p=b(7), clear-p -> p=nil -> 6.
            (check (= 6 (funcall b-nonlin)) "Branch-local :NONLINEAR refinement failed")
            (check (= 15 (funcall b-typep)) "Compile-time TYPEP constant folding failed")))
-        ;; Negative soundness checks: closure mutation and diverging leak must NOT refine :NONLINEAR!
-        (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-          (snowgrave:bind-entry unit (sym "NONLINEAR-CLOSURE-UNSAFE") (list st))
-          "Branch invoking closure unsafely refined :NONLINEAR variable")
-        (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-          (snowgrave:bind-entry unit (sym "NONLINEAR-DIVERGE-UNSAFE") (list st))
-          "Diverging branch leaked :NONLINEAR refinement past IF")))))
+        ;; Soundness checks: closure mutation and diverging leak must match unconfigured semantics!
+        (dolist (case '(("NONLINEAR-CLOSURE-UNSAFE" "Branch invoking closure unsafely refined :NONLINEAR variable")
+                        ("NONLINEAR-DIVERGE-UNSAFE" "Diverging branch leaked :NONLINEAR refinement past IF")))
+          (let* ((base-fn (uf (first case)))
+                 (bound-fn (snowgrave:bind-entry unit (sym (first case)) (list st))))
+            (check (equal (handler-case (list :ok (funcall base-fn st))
+                            (error (c) (list :err (type-of c))))
+                          (handler-case (list :ok (funcall bound-fn))
+                            (error (c) (list :err (type-of c)))))
+                   "~A" (second case))))))))
 
 (defun dotimes-unroll-and-values-tests ()
   ;; 1. Constant-bound DOTIMES unrolling over sealed heterogeneous component vectors,
@@ -1601,6 +1632,7 @@ proving mutated slots never auto-infer."
             (via-unbind :initarg :v :reader box-ub)
             (truly-imm :initarg :v :reader box-imm)))
          (defun mk () (make-instance 'mut-box :v (make-instance 'a)))
+         (defun mk-b () (make-instance 'b))
          (defun mutate-sv (box x) (setf (slot-value box 'via-sv) x))
          (defun mutate-ws (box x) (with-slots (via-ws) box (setq via-ws x)))
          (defun unbind-ub (box) (slot-makunbound box 'via-unbind))
@@ -1610,26 +1642,35 @@ proving mutated slots never auto-infer."
          (defun read-ws (box) (tag (box-ws box)))
          (defun read-ub (box) (tag (box-ub box)))
          (defun read-imm (box) (tag (box-imm box))))"
-       "(mk mutate-sv mutate-ws unbind-ub read-acc read-wr read-sv read-ws read-ub read-imm)"
-       "((mk ()) (mutate-sv (mut-box t)) (mutate-ws (mut-box t)) (unbind-ub (mut-box))
+       "(mk mk-b mutate-sv mutate-ws unbind-ub read-acc read-wr read-sv read-ws read-ub read-imm)"
+       "((mk ()) (mk-b ()) (mutate-sv (mut-box t)) (mutate-ws (mut-box t)) (unbind-ub (mut-box))
          (read-acc (mut-box)) (read-wr (mut-box)) (read-sv (mut-box))
          (read-ws (mut-box)) (read-ub (mut-box)) (read-imm (mut-box)))"
        "(tag box-acc (setf box-acc) box-wr-read box-wr-set box-sv box-ws box-ub box-imm)")
     (flet ((sym (name) (find-symbol name package)))
-      (let ((box (funcall (snowgrave:unit-function unit (sym "MK")))))
-        ;; The truly immutable slot specializes with :ROLES NIL:
-        (check (eq :a (funcall (snowgrave:bind-entry unit (sym "READ-IMM") (list box))))
-               "Truly immutable slot on mixed class failed to auto-infer")
-        ;; Every mutated/unboundable slot MUST reject with :CONFIGURATION-DISPATCH when :ROLES NIL:
-        (dolist (case '(("READ-ACC" "Slot with :ACCESSOR")
-                        ("READ-WR" "Slot with :WRITER")
-                        ("READ-SV" "Reader-only slot mutated via (SETF (SLOT-VALUE ...))")
-                        ("READ-WS" "Reader-only slot mutated via WITH-SLOTS")
-                        ("READ-UB" "Reader-only slot targeted by SLOT-MAKUNBOUND")))
-          (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-            (snowgrave:bind-entry unit (sym (first case)) (list box))
-            "~A was unsoundly auto-inferred as a role" (second case))))))
-  ;; Part C: Computed (SETF (SLOT-VALUE obj dyn-slot) val) disables auto-inference for ALL slots!
+      (let ((box (funcall (snowgrave:unit-function unit (sym "MK"))))
+            (b-inst (funcall (snowgrave:unit-function unit (sym "MK-B")))))
+        ;; Truly immutable AND mutable slots auto-specialize with :ROLES NIL (0 selectors on fast path),
+        ;; AND mutable slots MUST NOT constant-fold stale values after mutation!
+        (let ((b-imm (snowgrave:bind-entry unit (sym "READ-IMM") (list box)))
+              (b-sv (snowgrave:bind-entry unit (sym "READ-SV") (list box)))
+              (b-ws (snowgrave:bind-entry unit (sym "READ-WS") (list box)))
+              (b-ub (snowgrave:bind-entry unit (sym "READ-UB") (list box))))
+          (snowgrave:call-with-poisoned-selectors
+           unit
+           (lambda ()
+             (check (eq :a (funcall b-imm)) "Truly immutable slot failed to auto-infer")
+             (check (eq :a (funcall b-sv)) "Mutable SV slot fast-path reached selector")
+             (check (eq :a (funcall b-ws)) "Mutable WS slot fast-path reached selector")
+             (check (eq :a (funcall b-ub)) "Mutable UB slot fast-path reached selector")))
+          (funcall (snowgrave:unit-function unit (sym "MUTATE-SV")) box b-inst)
+          (funcall (snowgrave:unit-function unit (sym "MUTATE-WS")) box b-inst)
+          (funcall (snowgrave:unit-function unit (sym "UNBIND-UB")) box)
+          (check (eq :b (funcall b-sv)) "Mutated SV slot returned stale constant-folded value")
+          (check (eq :b (funcall b-ws)) "Mutated WS slot returned stale constant-folded value")
+          (check (eq :unbound (handler-case (funcall b-ub) (error () :unbound)))
+                 "Unbound slot returned stale constant-folded value")))))
+  ;; Part C: Computed (SETF (SLOT-VALUE obj dyn-slot) val) disables constant-folding so mutations stay live!
   (multiple-value-bind (unit package)
       (make-fixture
        :auto-roles-computed-mut
@@ -1640,15 +1681,21 @@ proving mutated slots never auto-infer."
          (defmethod tag ((x b)) :b)
          (defclass box () ((item :initarg :item :reader box-item)))
          (defun mk () (make-instance 'box :item (make-instance 'a)))
+         (defun mk-b () (make-instance 'b))
          (defun dyn-write (box slot val) (setf (slot-value box slot) val))
          (defun read-item (box) (tag (box-item box))))"
-       "(mk dyn-write read-item)"
-       "((mk ()) (dyn-write (box symbol t)) (read-item (box)))"
+       "(mk mk-b dyn-write read-item)"
+       "((mk ()) (mk-b ()) (dyn-write (box symbol t)) (read-item (box)))"
        "(tag box-item)")
-    (let ((box (funcall (snowgrave:unit-function unit (find-symbol "MK" package)))))
-      (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-        (snowgrave:bind-entry unit (find-symbol "READ-ITEM" package) (list box))
-        "Computed (SETF (SLOT-VALUE obj dyn-slot)) did not disable auto-role inference"))))
+    (let* ((box (funcall (snowgrave:unit-function unit (find-symbol "MK" package))))
+           (b-inst (funcall (snowgrave:unit-function unit (find-symbol "MK-B" package))))
+           (b-read (snowgrave:bind-entry unit (find-symbol "READ-ITEM" package) (list box))))
+      (snowgrave:call-with-poisoned-selectors
+       unit (lambda () (check (eq :a (funcall b-read)) "Fast-path read failed")))
+      (funcall (snowgrave:unit-function unit (find-symbol "DYN-WRITE" package))
+               box (find-symbol "ITEM" package) b-inst)
+      (check (eq :b (funcall b-read))
+             "Computed (SETF (SLOT-VALUE obj dyn-slot)) returned stale constant-folded value"))))
 
 (defun capture-scoped-nonlinear-tests ()
   "Verify capture-scoped :NONLINEAR widening: unmodified loop variables survive
@@ -1846,6 +1893,163 @@ indirectly mutated variables STILL widen and reject unsafe dispatch."
                         ("CATCH-LINEAR-CLOBBER" "CATCH nonlinear clobber" nil)
                         ("DOTIMES-ZERO-RESULT-LEAK" "DOTIMES result-form leak" (0))
                         ("HANDLER-BIND-CALL-CLOBBER" "HANDLER-BIND call clobber" (t))))
-          (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
-            (snowgrave:bind-entry unit (sym (first case)) (cons h (third case)) :roles vrole)
-            "~A failed to widen :nonlinear variable" (second case)))))))
+          (let* ((fn-name (sym (first case)))
+                 (args (cons h (third case)))
+                 (base-fn (snowgrave:unit-function unit fn-name))
+                 (bound-fn (snowgrave:bind-entry unit fn-name args :roles vrole)))
+            (check (equal (handler-case (list :ok (apply base-fn args))
+                            (error (c) (list :err (type-of c))))
+                          (handler-case (list :ok (funcall bound-fn))
+                            (error (c) (list :err (type-of c)))))
+                   "~A miscompiled :nonlinear variable" (second case))))))))
+
+(defun static-clos-upgrades-tests ()
+  "Verify host CLOS lowering (LOWER-VALUE), direct DEFGENERIC entries, RUNTIME-ARG
+parameters, MAKE-INSTANCE inside configured entries, and zero-:ROLES heterogeneous pipelines."
+  ;; 1. Host CLOS lowering (including cycles, unbound slot, shared vectors & u64 arrays)
+  ;;    + direct DEFGENERIC entry + RUNTIME-ARG + MAKE-INSTANCE + zero :ROLES!
+  (let* ((pkg-name (format nil "SNOWGRAVE.UPGRADE.TEST.~D" (incf *fixture-sequence*)))
+         (pkg (make-package pkg-name :use '(:cl))))
+    (unwind-protect
+         (let* ((*package* pkg)
+                (forms (read-from-string
+                        "((defclass stage () ())
+                          (defclass stage-add (stage) ((delta :type fixnum :initarg :delta :reader stage-delta)))
+                          (defclass stage-mul (stage) ((factor :type fixnum :initarg :factor :reader stage-factor)))
+                          (defclass pipe ()
+                            ((stages :type simple-vector :initarg :stages :accessor pipe-stages)
+                             (self-ref :initform nil :accessor pipe-self)
+                             (opt-slot :initarg :opt :accessor pipe-opt)
+                             (buf :type (simple-array (unsigned-byte 64) (*)) :initarg :buf :reader pipe-buf)))
+                          (defclass work-item ()
+                            ((payload :type fixnum :initarg :payload :reader item-payload)))
+                          (defgeneric run-stage (stage x))
+                          (defmethod run-stage ((s stage-add) x) (+ x (stage-delta s)))
+                          (defmethod run-stage ((s stage-mul) x) (* x (stage-factor s)))
+                          (defgeneric eval-pipe (pipe x))
+                          (defmethod eval-pipe ((p pipe) x)
+                            (let ((acc x)
+                                  (vec (pipe-stages p)))
+                              (dotimes (i (length vec))
+                                (setf acc (run-stage (svref vec i) acc)))
+                              (setf (aref (pipe-buf p) 0) (the (unsigned-byte 64) acc))
+                              (let ((w (make-instance 'work-item :payload acc)))
+                                (item-payload w)))))")))
+           (dolist (f forms) (eval f))
+           (flet ((s (n) (find-symbol n pkg)))
+             (let* ((unit (snowgrave:close-source-unit
+                           (list :forms forms)
+                           :unit-name :static-clos-upgrades
+                           :entries (list (s "EVAL-PIPE"))
+                           :external-domains (list (list (s "EVAL-PIPE") (list (s "PIPE") 'fixnum)))
+                           :universe '(fixnum)))
+                    (raw-buf (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0))
+                    (host-pipe (make-instance (s "PIPE")
+                                              :stages (vector (make-instance (s "STAGE-ADD") :delta 5)
+                                                              (make-instance (s "STAGE-MUL") :factor 3))
+                                              :buf raw-buf)))
+               ;; Cycle in host graph + intentionally unbound slot opt-slot!
+               (setf (slot-value host-pipe (s "SELF-REF")) host-pipe)
+               (let* ((closed-pipe (snowgrave:lower-value unit host-pipe))
+                      ;; Direct DEFGENERIC entry + RUNTIME-ARG + ZERO :ROLES!
+                      (bound (snowgrave:bind-entry unit (s "EVAL-PIPE")
+                                                   (list closed-pipe (snowgrave:runtime-arg 'fixnum)))))
+                 ;; Un-lowered host object rejected with crisp error:
+                 (check-signals (snowgrave:snowgrave-error :configuration-arguments)
+                   (snowgrave:bind-entry unit (s "EVAL-PIPE")
+                                         (list host-pipe (snowgrave:runtime-arg 'fixnum)))
+                   "Un-lowered host CLOS object was not caught cleanly")
+                 ;; Poisoned selectors: 0 selector calls, runtime fixnum args, MAKE-INSTANCE works,
+                 ;; shared raw u64 buffer updated in place!
+                 (snowgrave:call-with-poisoned-selectors
+                  unit
+                  (lambda ()
+                    (check (= 21 (funcall bound 2)) "Lowered DEFGENERIC+RUNTIME-ARG (2+5)*3 /= 21")
+                    (check (= 21 (aref raw-buf 0)) "Shared raw u64 buffer was not updated")
+                    (check (= 45 (funcall bound 10)) "Second runtime arg (10+5)*3 /= 45")
+                    (check (= 45 (aref raw-buf 0)) "Shared raw u64 buffer mismatch on 2nd call")))))))
+      (delete-package pkg)))
+  ;; 2. Regression tests for blind-audit edge cases:
+  ;;    - exhaustive-p fallback with (t) default method when mutable slot changes to unseen class/NIL
+  ;;    - nested :native cuts (integer / number / t) with RUNTIME-ARG (no stack overflow!)
+  ;;    - unsealed mutable component vector mutation (no spurious seal crash!)
+  ;;    - (RUNTIME-ARG 'base) accepting subclass SUB
+  ;;    - MAKE-INSTANCE escaping downward lambda rejection + side-effecting class-designator preservation
+  ;;    - (SETF ...) DEFGENERIC entry + :external-domains enforcement
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :static-clos-audit-regressions
+       "((defclass base () ((v :initarg :v :initform 0 :accessor base-v)))
+         (defclass a (base) ())
+         (defclass b (base) ())
+         (defclass c (base) ())
+         (defclass box () ((item :initarg :item :accessor box-item)))
+         (defclass cb () ((fn :initarg :fn :reader cb-fn)))
+         (defgeneric tag (x))
+         (defmethod tag ((x a)) :is-a)
+         (defmethod tag (x) :other)
+         (defgeneric num-kind (x))
+         (defmethod num-kind ((x integer)) :int)
+         (defmethod num-kind ((x number)) :num)
+         (defmethod num-kind (x) :other)
+         (defgeneric base-id (x))
+         (defmethod base-id ((x a)) :a)
+         (defmethod base-id ((x b)) :b)
+         (defmethod base-id ((x base)) :base)
+         (defun mk-box (which) (make-instance 'box :item (ecase which (0 (make-instance 'a)) (1 (make-instance 'b)) (2 (make-instance 'c)))))
+         (defun mk-sub (which) (ecase which (0 (make-instance 'a)) (1 (make-instance 'b)) (2 (make-instance 'c))))
+         (defun mk-vec () (vector (make-instance 'a) (make-instance 'b)))
+         (defun read-tag (box) (tag (box-item box)))
+         (defun set-item (box val) (setf (box-item box) val))
+         (defun read-vec-0 (vec) (tag (svref vec 0)))
+         (defun run-num (x) (num-kind x))
+         (defun make-escaping-cb () (make-instance 'cb :fn (lambda () 42)))
+         (defun make-side-effect (arr) (make-instance (progn (setf (aref arr 0) 99) 'a) :v 7)))"
+       "(mk-box mk-sub mk-vec read-tag set-item read-vec-0 run-num make-escaping-cb make-side-effect base-id (setf base-v))"
+       "((mk-box (fixnum)) (mk-sub (fixnum)) (mk-vec ()) (read-tag (box)) (set-item (box t))
+         (read-vec-0 (simple-vector)) (run-num (number)) (make-escaping-cb ())
+         (make-side-effect ((simple-array fixnum (*)))) (base-id (base)) ((setf base-v) (t base)))"
+       "(base-v (setf base-v) box-item (setf box-item) cb-fn tag num-kind base-id)"
+       :universe "(fixnum integer number simple-vector (simple-array fixnum (*)))")
+    (flet ((sym (n) (find-symbol n package))
+           (uf (n) (snowgrave:unit-function unit (find-symbol n package))))
+      ;; (a) Unsound exhaustive-p fallback regression:
+      (let* ((box (funcall (uf "MK-BOX") 0))
+             (b-tag (snowgrave:bind-entry unit (sym "READ-TAG") (list box))))
+        (check (eq :is-a (funcall b-tag)) "Initial tag A failed")
+        (funcall (uf "SET-ITEM") box (funcall (uf "MK-SUB") 2))
+        (check (eq :other (funcall b-tag)) "Fallback (T) method returned NIL on unseen subclass C")
+        (funcall (uf "SET-ITEM") box nil)
+        (check (eq :other (funcall b-tag)) "Fallback (T) method returned NIL on NIL"))
+      ;; (b) Nested :native cuts (integer / number / t) with RUNTIME-ARG:
+      (let ((b-num (snowgrave:bind-entry unit (sym "RUN-NUM") (list (snowgrave:runtime-arg 'number)))))
+        (check (eq :int (funcall b-num 42)) "Nested :native integer cut failed")
+        (check (eq :num (funcall b-num 1.5d0)) "Nested :native number cut failed"))
+      ;; (c) Unsealed mutable component simple-vector mutation:
+      (let* ((vec (funcall (uf "MK-VEC")))
+             (b-vec (snowgrave:bind-entry unit (sym "READ-VEC-0") (list vec))))
+        (check (eq :is-a (funcall b-vec)) "Unsealed vector read initial failed")
+        (setf (svref vec 0) (svref vec 1))
+        (check (eq :other (funcall b-vec)) "Mutating unsealed vector crashed or returned stale element"))
+      ;; (d) (RUNTIME-ARG 'base) accepts subclasses a, b, c:
+      (let ((b-id (snowgrave:bind-entry unit (sym "BASE-ID") (list (snowgrave:runtime-arg (sym "BASE"))))))
+        (snowgrave:call-with-poisoned-selectors
+         unit
+         (lambda ()
+           (check (eq :a (funcall b-id (funcall (uf "MK-SUB") 0))) "RUNTIME-ARG base failed on subclass A")
+           (check (eq :b (funcall b-id (funcall (uf "MK-SUB") 1))) "RUNTIME-ARG base failed on subclass B")
+           (check (eq :base (funcall b-id (funcall (uf "MK-SUB") 2))) "RUNTIME-ARG base failed on subclass C"))))
+      ;; (e) MAKE-INSTANCE escaping lambda rejected + class-arg side effects preserved:
+      (check-signals (snowgrave:snowgrave-error :configuration-indirect-call)
+        (snowgrave:bind-entry unit (sym "MAKE-ESCAPING-CB") nil)
+        "MAKE-INSTANCE did not audit escaping downward lambda")
+      (let* ((arr (make-array 1 :element-type 'fixnum :initial-element 0))
+             (b-se (snowgrave:bind-entry unit (sym "MAKE-SIDE-EFFECT") (list arr)))
+             (obj (funcall b-se)))
+        (check (= 99 (aref arr 0)) "MAKE-INSTANCE dropped side effect in class-designator form")
+        (check (= 7 (funcall (snowgrave:unit-function unit (list 'setf (sym "BASE-V"))) 7 obj))
+               "(SETF ...) DEFGENERIC entry failed"))
+      ;; (f) DEFGENERIC :external-domains check rejects invalid domain:
+      (check-signals (type-error)
+        (funcall (uf "BASE-ID") 123)
+        "DEFGENERIC entry did not enforce :EXTERNAL-DOMAINS"))))

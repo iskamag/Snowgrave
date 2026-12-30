@@ -265,6 +265,11 @@
                           :type (closed-name build (dispatch-cut-type cut))
                           :excluded (mapcar (lambda (d) (closed-name build d))
                                             (struct-descendants build (dispatch-cut-type cut)))))
+                        (:native
+                         (make-dispatch-domain
+                          :kind :native
+                          :type (dispatch-cut-type cut)
+                          :excluded (copy-list (dispatch-cut-excluded cut))))
                         (otherwise
                          (make-dispatch-domain
                           :kind (dispatch-cut-kind cut)
@@ -297,10 +302,21 @@
                             collect (if (= stride 1) form (list '* stride form))))))))
 
 (defun generic-entry-form (build generic shape axes abi overflow clauses)
-  (let ((arguments (method-call-abi-list-parameter abi))
+  (let* ((arguments (method-call-abi-list-parameter abi))
         (required (length (lambda-shape-required shape)))
         (supplied (loop repeat (length (lambda-shape-optional shape)) collect (gensym "SUPPLIED")))
         (count (method-call-abi-optional-count abi))
+        (entry-checks
+          (when (member generic (getf (build-declaration build) :entries) :test #'equal)
+            (let ((domains (second (assoc generic (getf (build-declaration build) :external-domains) :test #'equal))))
+              (unless (= required (length domains))
+                (unsupported :entry-domain
+                             "Entry ~S needs one declared domain per required parameter." generic))
+              (loop for pos below required
+                    for domain in domains
+                    for var = (call-abi-argument abi pos)
+                    collect `(unless ,(entry-domain-test build domain var)
+                               (error 'type-error :datum ,var :expected-type ',domain))))))
         (cell-index (gensym "CELL")))
     `(defun ,(closed-name build generic) ,(generic-entry-lambda-list abi supplied overflow)
        ,@(when (and arguments (plusp required))
@@ -308,6 +324,7 @@
                     (error ',(closed-name build '%program-error)
                            :format-control "Too few arguments for closed generic ~S: ~S."
                            :format-arguments (list ',generic ,arguments)))))
+       ,@entry-checks
        (let (,@(when count
                  (list `(,count (cond ,@(loop for present in (reverse supplied)
                                               for seen downfrom (length supplied)

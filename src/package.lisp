@@ -5,7 +5,7 @@
            #:unit-function #:unit-source #:unit-metadata #:unit-report
            #:unit-selector-names #:call-with-poisoned-selectors
            #:write-unit-source #:write-unit-metadata
-           #:bind-entry
+           #:lower-value #:runtime-arg #:bind-entry
            #:snowgrave-error #:unsupported-definition #:unclosed-call
            #:error-feature #:error-detail))
 
