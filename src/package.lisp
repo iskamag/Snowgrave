@@ -1,6 +1,7 @@
 (defpackage #:snowgrave
   (:use #:common-lisp)
   (:export #:close-source-unit #:closed-unit #:closed-unit-p
+           #:asdf-source-files
            #:unit-function #:unit-source #:unit-metadata #:unit-report
            #:unit-selector-names #:call-with-poisoned-selectors
            #:write-unit-source #:write-unit-metadata

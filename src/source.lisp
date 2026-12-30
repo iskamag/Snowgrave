@@ -12,6 +12,56 @@
         (t (return))))
     (values (nreverse prefix) body)))
 
+(defun asdf-exclude-match-p (component pathname exclude)
+  (let ((name (asdf:component-name component))
+        (stem (pathname-name pathname))
+        (file (file-namestring pathname))
+        (ns (namestring pathname))
+        (real (or (ignore-errors (truename pathname)) pathname)))
+    (some (lambda (item)
+            (cond ((pathnamep item)
+                   (equal real (or (ignore-errors (truename item)) item)))
+                  ((or (stringp item) (symbolp item))
+                   (let* ((needle (string item))
+                          (nlen (length needle))
+                          (slen (length ns)))
+                     (or (string-equal needle name)
+                         (and stem (string-equal needle stem))
+                         (string-equal needle file)
+                         (and (<= nlen slen)
+                              (string-equal needle ns :start2 (- slen nlen))
+                              (or (= nlen slen)
+                                  (member (char ns (- slen nlen 1)) '(#\/ #\\)))))))
+                  (t nil)))
+          exclude)))
+
+(defun asdf-source-files (systems &key exclude)
+  "Collect ordered .lisp source pathnames from SYSTEMS (a system designator or
+list of system designators), preserving ASDF component order, honoring
+:IF-FEATURE, deduplicating by truename, and omitting entries matching EXCLUDE
+(pathnames, component names, filenames, or relative path suffixes)."
+  (let ((system-list (if (listp systems) systems (list systems)))
+        (excludes (if (listp exclude) exclude (list exclude)))
+        (seen (make-hash-table :test #'equal))
+        (files nil))
+    (labels ((walk (component)
+               (let ((feature (asdf/component:component-if-feature component)))
+                 (when (or (null feature) (uiop:featurep feature))
+                   (typecase component
+                     (asdf:module
+                      (dolist (child (asdf:module-components component))
+                        (walk child)))
+                     (asdf:cl-source-file
+                      (let* ((path (asdf:component-pathname component))
+                             (key (namestring (or (ignore-errors (truename path)) path))))
+                        (unless (or (gethash key seen)
+                                    (and excludes (asdf-exclude-match-p component path excludes)))
+                          (setf (gethash key seen) t)
+                          (push path files)))))))))
+      (dolist (designator system-list)
+        (walk (asdf:find-system designator))))
+    (nreverse files)))
+
 (defun read-source (source)
   (unless (and (listp source) (member (first source) '(:forms :files)))
     (unsupported :source-unit "Expected (:FORMS forms) or (:FILES pathnames...)."))

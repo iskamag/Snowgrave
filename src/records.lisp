@@ -7,7 +7,7 @@
 
 (defstruct slot-description
   name field index type storage-type storage-initform initargs initform initform-p
-  (bound-accessor nil) (bound-bit nil))
+  (bound-accessor nil) (bound-bit nil) (immutable-p nil :type boolean))
 (defstruct class-description
   name type allocator constructor predicate (bound-accessors nil) slots cpl defaults)
 

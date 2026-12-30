@@ -233,4 +233,23 @@
       (check (equal '(:a 1 :b 3)
                     (funcall (snowgrave:unit-function unit (find-symbol "ENTRY" package))
                              '(:a 1 :skip 2 :b 3)))
-             "LOOP append failed after %RPLACD host normalization"))))
+             "LOOP append failed after %RPLACD host normalization")))
+  ;; ASDF-SOURCE-FILES helper: preserves system order, modules, :if-feature, dedup, and :exclude.
+  (let* ((all (snowgrave:asdf-source-files :snowgrave))
+         (dedup (snowgrave:asdf-source-files '(:snowgrave :snowgrave)))
+         (filtered (snowgrave:asdf-source-files
+                    :snowgrave
+                    :exclude (list "package" "unit.lisp" "src/specialization/facts.lisp"
+                                   (car (last all))))))
+    (check (and (plusp (length all))
+                (every #'pathnamep all)
+                (string-equal "package.lisp" (file-namestring (first all)))
+                (string-equal "configuration-entry.lisp" (file-namestring (car (last all)))))
+           "ASDF-SOURCE-FILES lost ordering or pathnames for :SNOWGRAVE")
+    (check (some (lambda (p) (string-equal "forms.lisp" (file-namestring p))) all)
+           "ASDF-SOURCE-FILES did not descend into nested ASDF modules")
+    (check (= (length all) (length dedup))
+           "ASDF-SOURCE-FILES did not deduplicate repeated systems")
+    (check (= (- (length all) 4) (length filtered))
+           "ASDF-SOURCE-FILES :EXCLUDE removed ~D files instead of 4"
+           (- (length all) (length filtered)))))

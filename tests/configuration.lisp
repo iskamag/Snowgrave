@@ -530,6 +530,39 @@
       (check-signals (snowgrave:snowgrave-error :configuration-role)
         (snowgrave:bind-entry unit (find-symbol "RUN" package) (list obj) :roles conflict-roles)
         "Conflicting repeated role across superclasses was not rejected")))
+  ;; Loop-local basic-block SETQ fact propagation + closure-mutation soundness trap:
+  ;; (loop for x = (svref vec i) thereis (and x (item-tag x))) must specialize cleanly,
+  ;; while a closure mutating x between SETQ and use must still reject residual dispatch!
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :loop-local-refinement
+       "((defclass item () ((tag :initarg :tag :reader item-tag)))
+         (defclass holder () ((vec :initarg :vec :reader holder-vec)))
+         (defun mk () (make-instance 'holder :vec (vector (make-instance 'item :tag :hit) nil)))
+         (defun scan-ok (h n)
+           (let ((vec (holder-vec h)))
+             (loop for i of-type fixnum below n
+                   for x = (svref vec i)
+                   thereis (and x (eq (item-tag x) :hit)))))
+         (defun scan-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (flet ((clobber () (setq x nil)))
+               (tagbody
+                top
+                 (setq x (svref vec 0))
+                 (clobber)
+                 (when (plusp n)
+                   (return-from scan-clobber (item-tag x))))))))"
+       "(mk scan-ok scan-clobber)"
+       "((mk ()) (scan-ok (holder fixnum)) (scan-clobber (holder fixnum)))"
+       "(item-tag holder-vec)")
+    (let* ((h (funcall (snowgrave:unit-function unit (find-symbol "MK" package))))
+           (roles (fixture-read package "((holder vec))"))
+           (bound (snowgrave:bind-entry unit (find-symbol "SCAN-OK" package) (list h 2) :roles roles)))
+      (check (eq t (funcall bound)) "LOOP-local SETQ + (AND X ...) failed to specialize")
+      (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
+        (snowgrave:bind-entry unit (find-symbol "SCAN-CLOBBER" package) (list h 1) :roles roles)
+        "Closure clobbering loop variable failed to widen :nonlinear fact")))
   ;; Configured &KEY generics (with :before/:after/:around, CALL-NEXT-METHOD, and key validation)
   (multiple-value-bind (unit package)
       (make-fixture
@@ -1380,3 +1413,439 @@ and compile-time TYPEP constant folding."
                (let ((bytes (- (test-bytes-consed) before)))
                  (check (zerop bytes)
                         "Unrolled DOTIMES + VALUES->MVB allocated ~D bytes" bytes))))))))))
+
+(defun auto-inferred-roles-tests ()
+  "Verify automatic singleton role inference for immutable slots (closed records,
+typed arrays, homogeneous & heterogeneous component vectors, NIL optionals, and
+composition with explicit mutable exchange groups), plus negative soundness checks
+proving mutated slots never auto-infer."
+  ;; Part A: Positive auto-inference with :ROLES NIL + mixed explicit exchange groups.
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :auto-inferred-roles
+       "((defclass leaf () ((v :type fixnum :initarg :v :reader leaf-v)))
+         (defclass alt-leaf (leaf) ())
+         (defclass stage () ())
+         (defclass stage-add (stage) ((delta :type fixnum :initarg :delta :reader stage-delta)))
+         (defclass stage-mul (stage) ((factor :type fixnum :initarg :factor :reader stage-factor)))
+         (defgeneric eval-leaf (x))
+         (defmethod eval-leaf ((x leaf)) (leaf-v x))
+         (defmethod eval-leaf ((x alt-leaf)) (* 100 (leaf-v x)))
+         (defgeneric run-stage (s x))
+         (defmethod run-stage ((s stage-add) x) (declare (type fixnum x)) (+ x (stage-delta s)))
+         (defmethod run-stage ((s stage-mul) x) (declare (type fixnum x)) (* x (stage-factor s)))
+         ;; Immutable slots WITHOUT :type declarations holding closed records, typed u64 arrays,
+         ;; component vectors, optional NIL, and an all-NIL mutable table.
+         (defclass holder ()
+           ((inner :initarg :inner :reader holder-inner)))
+         (defclass bank ()
+           ((words :initarg :words :reader bank-words)))
+         (defclass opt-node ()
+           ((child :initarg :child :initform nil :reader opt-child)))
+         (defclass swap-pair ()
+           ((front :initarg :front :accessor pair-front)
+            (back :initarg :back :accessor pair-back)))
+         (defclass system-root ()
+           ((nested :initarg :nested :reader root-nested)
+            (bank :initarg :bank :reader root-bank)
+            (holders :initarg :holders :reader root-holders)
+            (stages :initarg :stages :reader root-stages)
+            (opt :initarg :opt :initform nil :reader root-opt)
+            (table :initarg :table :reader root-table)
+            (pair :initarg :pair :reader root-pair)))
+         (defun mk-root ()
+           (let ((w1 (make-array 4 :element-type '(unsigned-byte 64)
+                                   :initial-contents '(#xf000000000000001 2 3 4)))
+                 (w2 (make-array 4 :element-type '(unsigned-byte 64)
+                                   :initial-contents '(#x8000000000000005 6 7 8))))
+             (make-instance 'system-root
+                            :nested (make-instance 'holder :inner (make-instance 'leaf :v 7))
+                            :bank (make-instance 'bank :words w1)
+                            :holders (vector (make-instance 'holder :inner (make-instance 'leaf :v 10))
+                                             (make-instance 'holder :inner (make-instance 'leaf :v 20)))
+                            :stages (vector (make-instance 'stage-add :delta 5)
+                                            (make-instance 'stage-mul :factor 3))
+                            :opt nil
+                            :table (vector nil nil)
+                            :pair (make-instance 'swap-pair
+                                                 :front (make-instance 'bank :words w1)
+                                                 :back (make-instance 'bank :words w2)))))
+         (defun mk-opt (with-leaf)
+           (make-instance 'opt-node :child (when with-leaf (make-instance 'leaf :v 9))))
+         (defun mk-alt-leaf () (make-instance 'alt-leaf :v 2))
+         ;; 1. Deep immutable record chain + optional NIL folding with :ROLES NIL.
+         (defun run-chain (r)
+           (+ (eval-leaf (holder-inner (root-nested r)))
+              (if (root-opt r) (eval-leaf (root-opt r)) 0)))
+         ;; 2. Untyped immutable slot holding (simple-array (unsigned-byte 64) (4)):
+         ;;    unboxes with 0 bytes consed and remains element-mutable!
+         (defun run-u64-bank (r n)
+           (declare (optimize (speed 3) (safety 1)) (type fixnum n))
+           (let ((words (root-bank r))
+                 (hits 0))
+             (declare (type fixnum hits))
+             (let ((arr (bank-words words)))
+               (dotimes (k n)
+                 (declare (ignore k))
+                 (dotimes (i (length arr))
+                   (let ((w (aref arr i)))
+                     (declare (type (unsigned-byte 64) w))
+                     (when (plusp (logand w #x8000000000000000))
+                       (incf hits))))))
+             hits))
+         (defun mutate-bank (r idx val)
+           (declare (type fixnum idx) (type (unsigned-byte 64) val))
+           (setf (aref (bank-words (root-bank r)) idx) val))
+         ;; 3. Homogeneous AND heterogeneous component vectors with :ROLES NIL.
+         (defun run-vectors (r x)
+           (declare (type fixnum x))
+           (let ((hs (root-holders r))
+                 (st (root-stages r))
+                 (acc x))
+             (declare (type fixnum acc))
+             (dotimes (i (length hs))
+               (incf acc (eval-leaf (holder-inner (svref hs i)))))
+             (dotimes (i (length st) acc)
+               (setf acc (run-stage (svref st i) acc)))))
+         ;; 4. All-NIL simple-vector table stays mutable & unconstrained (not a NULL-only vector role).
+         (defun touch-table (r val)
+           (let ((tbl (root-table r)))
+             (setf (svref tbl 0) val)
+             (svref tbl 0)))
+         ;; 5. Unvisited opt-node from an unsealed argument vector must NOT crash or fold to NIL.
+         (defun check-unvisited-opt (visited-nil vec)
+           (declare (ignore visited-nil))
+           (let ((other (the opt-node (svref vec 0))))
+             (if (opt-child other) :has-child :no-child)))
+         ;; 5b. Mutable simple-vector slot holding closed records must NOT be auto-sealed!
+         (defun mutate-table-and-read (r l1 l2)
+           (let ((tbl (root-table r)))
+             (setf (svref tbl 0) l1)
+             (setf (svref tbl 1) l2)
+             (typep (svref tbl 1) 'alt-leaf)))
+         ;; 6. Explicit mutable exchange group (swap-pair (front back)) combined with
+         ;;    auto-inferred immutable slots inside the swapped banks!
+         (defun swap-and-read (r)
+           (let* ((p (root-pair r))
+                  (old-front (pair-front p))
+                  (old-back (pair-back p)))
+             (setf (pair-front p) old-back
+                   (pair-back p) old-front)
+             (logand #xff (aref (bank-words (pair-front p)) 0)))))"
+       "(mk-root mk-opt mk-alt-leaf run-chain run-u64-bank mutate-bank run-vectors touch-table check-unvisited-opt mutate-table-and-read swap-and-read)"
+       "((mk-root ()) (mk-opt (t)) (mk-alt-leaf ()) (run-chain (system-root)) (run-u64-bank (system-root fixnum))
+         (mutate-bank (system-root fixnum (unsigned-byte 64))) (run-vectors (system-root fixnum))
+         (touch-table (system-root t)) (check-unvisited-opt (opt-node simple-vector))
+         (mutate-table-and-read (system-root leaf alt-leaf))
+         (swap-and-read (system-root)))"
+       "(leaf-v stage-delta stage-factor eval-leaf run-stage holder-inner bank-words opt-child
+         pair-front (setf pair-front) pair-back (setf pair-back)
+         root-nested root-bank root-holders root-stages root-opt root-table root-pair)")
+    (flet ((sym (name) (find-symbol name package))
+           (uf (name) (snowgrave:unit-function unit (find-symbol name package))))
+      (let* ((root (funcall (uf "MK-ROOT")))
+             (opt-nil (funcall (uf "MK-OPT") nil))
+             (opt-leaf (funcall (uf "MK-OPT") t))
+             ;; All of these bind with :ROLES NIL!
+             (b-chain (snowgrave:bind-entry unit (sym "RUN-CHAIN") (list root)))
+             (b-u64 (snowgrave:bind-entry unit (sym "RUN-U64-BANK") (list root 10)))
+             (b-mut (snowgrave:bind-entry unit (sym "MUTATE-BANK") (list root 1 #x8000000000000009)))
+             (b-vecs (snowgrave:bind-entry unit (sym "RUN-VECTORS") (list root 2)
+                                           :roles (fixture-read package "((system-root holders stages))")))
+             (b-tbl (snowgrave:bind-entry unit (sym "TOUCH-TABLE") (list root 12345)))
+             (b-unvis (snowgrave:bind-entry unit (sym "CHECK-UNVISITED-OPT") (list opt-nil (vector opt-leaf))))
+             (b-mut-tbl (snowgrave:bind-entry unit (sym "MUTATE-TABLE-AND-READ")
+                                              (list root (funcall (uf "MK-ALT-LEAF")) (funcall (uf "MK-ALT-LEAF")))))
+             ;; Only the mutable exchange group needs explicit :roles!
+             (b-swap (snowgrave:bind-entry unit (sym "SWAP-AND-READ") (list root)
+                                           :roles (fixture-read package "((swap-pair (front back)))"))))
+        (snowgrave:call-with-poisoned-selectors
+         unit
+         (lambda ()
+           (check (= 7 (funcall b-chain)) "Auto-inferred chain + NIL optional failed")
+           ;; Initially 1 element has high bit set -> 10 iterations * 1 = 10.
+           (check (= 10 (funcall b-u64)) "Auto-inferred u64 typed array read failed")
+           (funcall b-mut)
+           ;; After setting idx 1 high bit, 10 iterations * 2 = 20.
+           (check (= 20 (funcall b-u64)) "Auto-inferred typed array lost element mutability")
+           ;; acc = 2 + 10 + 20 = 32 -> (+ 32 5) = 37 -> (* 37 3) = 111.
+           (check (= 111 (funcall b-vecs)) "Auto-inferred component vectors failed with :ROLES NIL")
+           (check (= 12345 (funcall b-tbl)) "All-NIL table was falsely constrained by vector-role inference")
+           (check (eq :has-child (funcall b-unvis)) "Unvisited opt-node was falsely folded from visited NIL")
+           (check (eq t (funcall b-mut-tbl)) "Undeclared mutable simple-vector slot was unsoundly auto-sealed")
+           ;; First swap puts w2 (#x...05) in front; second puts w1 (#x...01) back.
+           (check (= 5 (funcall b-swap)) "Explicit exchange group + auto-inferred sub-slots swap 1 failed")
+           (check (= 1 (funcall b-swap)) "Explicit exchange group + auto-inferred sub-slots swap 2 failed")
+           #+sbcl
+           (progn
+             (dotimes (i 5) (funcall b-u64))
+             (let ((before (test-bytes-consed)))
+               (dotimes (i 200) (funcall b-u64))
+               (let ((bytes (- (test-bytes-consed) before)))
+                 (check (zerop bytes)
+                        "Auto-inferred u64 typed-array slot allocated ~D bytes" bytes)))))))))
+  ;; Part B: Negative soundness tests — mutated slots MUST NEVER auto-infer!
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :auto-roles-soundness
+       "((defclass a () ())
+         (defclass b () ())
+         (defgeneric tag (x))
+         (defmethod tag ((x a)) :a)
+         (defmethod tag ((x b)) :b)
+         (defclass mut-box ()
+           ((via-acc :initarg :v :accessor box-acc)
+            (via-writer :initarg :v :reader box-wr-read :writer box-wr-set)
+            (via-sv :initarg :v :reader box-sv)
+            (via-ws :initarg :v :reader box-ws)
+            (via-unbind :initarg :v :reader box-ub)
+            (truly-imm :initarg :v :reader box-imm)))
+         (defun mk () (make-instance 'mut-box :v (make-instance 'a)))
+         (defun mutate-sv (box x) (setf (slot-value box 'via-sv) x))
+         (defun mutate-ws (box x) (with-slots (via-ws) box (setq via-ws x)))
+         (defun unbind-ub (box) (slot-makunbound box 'via-unbind))
+         (defun read-acc (box) (tag (box-acc box)))
+         (defun read-wr (box) (tag (box-wr-read box)))
+         (defun read-sv (box) (tag (box-sv box)))
+         (defun read-ws (box) (tag (box-ws box)))
+         (defun read-ub (box) (tag (box-ub box)))
+         (defun read-imm (box) (tag (box-imm box))))"
+       "(mk mutate-sv mutate-ws unbind-ub read-acc read-wr read-sv read-ws read-ub read-imm)"
+       "((mk ()) (mutate-sv (mut-box t)) (mutate-ws (mut-box t)) (unbind-ub (mut-box))
+         (read-acc (mut-box)) (read-wr (mut-box)) (read-sv (mut-box))
+         (read-ws (mut-box)) (read-ub (mut-box)) (read-imm (mut-box)))"
+       "(tag box-acc (setf box-acc) box-wr-read box-wr-set box-sv box-ws box-ub box-imm)")
+    (flet ((sym (name) (find-symbol name package)))
+      (let ((box (funcall (snowgrave:unit-function unit (sym "MK")))))
+        ;; The truly immutable slot specializes with :ROLES NIL:
+        (check (eq :a (funcall (snowgrave:bind-entry unit (sym "READ-IMM") (list box))))
+               "Truly immutable slot on mixed class failed to auto-infer")
+        ;; Every mutated/unboundable slot MUST reject with :CONFIGURATION-DISPATCH when :ROLES NIL:
+        (dolist (case '(("READ-ACC" "Slot with :ACCESSOR")
+                        ("READ-WR" "Slot with :WRITER")
+                        ("READ-SV" "Reader-only slot mutated via (SETF (SLOT-VALUE ...))")
+                        ("READ-WS" "Reader-only slot mutated via WITH-SLOTS")
+                        ("READ-UB" "Reader-only slot targeted by SLOT-MAKUNBOUND")))
+          (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
+            (snowgrave:bind-entry unit (sym (first case)) (list box))
+            "~A was unsoundly auto-inferred as a role" (second case))))))
+  ;; Part C: Computed (SETF (SLOT-VALUE obj dyn-slot) val) disables auto-inference for ALL slots!
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :auto-roles-computed-mut
+       "((defclass a () ())
+         (defclass b () ())
+         (defgeneric tag (x))
+         (defmethod tag ((x a)) :a)
+         (defmethod tag ((x b)) :b)
+         (defclass box () ((item :initarg :item :reader box-item)))
+         (defun mk () (make-instance 'box :item (make-instance 'a)))
+         (defun dyn-write (box slot val) (setf (slot-value box slot) val))
+         (defun read-item (box) (tag (box-item box))))"
+       "(mk dyn-write read-item)"
+       "((mk ()) (dyn-write (box symbol t)) (read-item (box)))"
+       "(tag box-item)")
+    (let ((box (funcall (snowgrave:unit-function unit (find-symbol "MK" package)))))
+      (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
+        (snowgrave:bind-entry unit (find-symbol "READ-ITEM" package) (list box))
+        "Computed (SETF (SLOT-VALUE obj dyn-slot)) did not disable auto-role inference"))))
+
+(defun capture-scoped-nonlinear-tests ()
+  "Verify capture-scoped :NONLINEAR widening: unmodified loop variables survive
+local FLET/LABELS calls and downward closures, while directly, transitively, or
+indirectly mutated variables STILL widen and reject unsafe dispatch."
+  (multiple-value-bind (unit package)
+      (make-fixture
+       :capture-scoped-nonlinear
+       "((defclass item () ((tag :initarg :tag :reader item-tag)))
+         (defclass holder () ((vec :initarg :vec :reader holder-vec)))
+         (defun mk () (make-instance 'holder :vec (vector (make-instance 'item :tag :hit) nil)))
+         (defun map-n (n fn)
+           (declare (type fixnum n))
+           (dotimes (i n) (funcall fn i)))
+         ;; Positive 1: FLET mutating COUNT does not wipe loop var X (both before and inside WHEN X).
+         (defun flet-safe (h n)
+           (declare (type fixnum n))
+           (let ((vec (holder-vec h)) (x nil) (count 0))
+             (declare (type fixnum count))
+             (flet ((bump () (incf count)))
+               (tagbody
+                top
+                 (setq x (svref vec 0))
+                 (bump)
+                 (when x
+                   (bump)
+                   (when (plusp n)
+                     (return-from flet-safe (values (item-tag x) count))))))))
+         ;; Positive 2: (FUNCALL #'bump) does not wipe X.
+         (defun funcall-flet-safe (h n)
+           (declare (type fixnum n))
+           (let ((vec (holder-vec h)) (x nil) (count 0))
+             (declare (type fixnum count))
+             (flet ((bump () (incf count)))
+               (tagbody
+                top
+                 (setq x (svref vec 0))
+                 (funcall #'bump)
+                 (when x
+                   (funcall #'bump)
+                   (when (plusp n)
+                     (return-from funcall-flet-safe (values (item-tag x) count))))))))
+         ;; Positive 3: Owned higher-order call with downward closure mutating COUNT preserves X.
+         (defun downward-safe (h n)
+           (declare (type fixnum n))
+           (let ((vec (holder-vec h)) (x nil) (count 0))
+             (declare (type fixnum count))
+             (tagbody
+              top
+               (setq x (svref vec 0))
+               (map-n 3 (lambda (i) (declare (type fixnum i)) (incf count i)))
+               (when x
+                 (map-n 2 (lambda (i) (declare (type fixnum i)) (incf count i)))
+                 (when (plusp n)
+                   (return-from downward-safe (values (item-tag x) count)))))))
+         ;; Negative 1: FLET mutating X inside (WHEN X ...) must reject!
+         (defun flet-branch-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (flet ((clobber () (setq x nil)))
+               (tagbody
+                top
+                 (setq x (svref vec 0))
+                 (when x
+                   (clobber)
+                   (when (plusp n)
+                     (return-from flet-branch-clobber (item-tag x))))))))
+         ;; Negative 2: Transitive LABELS (outer -> inner mutates X) must reject!
+         (defun labels-transitive-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (labels ((inner () (setq x nil))
+                      (outer () (inner)))
+               (tagbody
+                top
+                 (setq x (svref vec 0))
+                 (when x
+                   (outer)
+                   (when (plusp n)
+                     (return-from labels-transitive-clobber (item-tag x))))))))
+         ;; Negative 3: Nested FLET (outer calls inner mutating X) must reject!
+         (defun nested-flet-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (flet ((inner () (setq x nil)))
+               (flet ((outer () (inner)))
+                 (tagbody
+                  top
+                   (setq x (svref vec 0))
+                   (outer)
+                   (when (plusp n)
+                     (return-from nested-flet-clobber (item-tag x))))))))
+         ;; Negative 4: Passing mutating #'clobber to non-mutating FLET (run-fn) must reject!
+         (defun passed-flet-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (flet ((clobber () (setq x nil))
+                    (run-fn (f) (funcall f)))
+               (tagbody
+                top
+                 (setq x (svref vec 0))
+                 (when x
+                   (run-fn #'clobber)
+                   (when (plusp n)
+                     (return-from passed-flet-clobber (item-tag x))))))))
+         ;; Negative 5: Downward lambda directly mutating X must reject!
+         (defun downward-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (tagbody
+              top
+               (setq x (svref vec 0))
+               (when x
+                 (map-n 2 (lambda (i) (declare (ignore i)) (setq x nil)))
+                 (when (plusp n)
+                   (return-from downward-clobber (item-tag x)))))))
+         ;; Negative 6: Downward lambda calling outer FLET that mutates X must reject!
+         (defun downward-indirect-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (flet ((clobber () (setq x nil)))
+               (tagbody
+                top
+                 (setq x (svref vec 0))
+                 (when x
+                   (map-n 2 (lambda (i) (declare (ignore i)) (clobber)))
+                   (when (plusp n)
+                     (return-from downward-indirect-clobber (item-tag x))))))))
+         ;; Negative 7: MULTIPLE-VALUE-CALL lambda mutating X must reject!
+         (defun mvcall-clobber (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (tagbody
+              top
+               (setq x (svref vec 0))
+               (multiple-value-call (lambda (&rest args) (declare (ignore args)) (setq x nil))
+                 (values 1 2))
+               (when (plusp n)
+                 (return-from mvcall-clobber (item-tag x))))))
+         ;; Negative 8: Sibling FLET must not leak :nonlinear SETQ into shared fn-env!
+         (defun flet-sibling-env-leak (h flag)
+           (let ((vec (holder-vec h)) (x nil))
+             (flet ((set-it () (setq x (svref vec 0)) :set)
+                    (use-it () (item-tag x)))
+               (if flag (set-it) (use-it)))))
+         ;; Negative 9: CATCH mutating X must widen X after CATCH!
+         (defun catch-linear-clobber (h)
+           (let ((x (svref (holder-vec h) 0)))
+             (catch 'k (setq x nil))
+             (item-tag x)))
+         ;; Negative 10: DOTIMES body SETQ must not leak into result-form when count <= 0!
+         (defun dotimes-zero-result-leak (h n)
+           (let ((vec (holder-vec h)) (x nil))
+             (dotimes (i n (item-tag x))
+               (declare (ignore i))
+               (setq x (svref vec 0)))))
+         ;; Negative 11: HANDLER-BIND mutating X across an ordinary call must widen X!
+         (defun maybe-signal (flag)
+           (when flag (signal 'simple-condition))
+           0)
+         (defun handler-bind-call-clobber (h flag)
+           (let ((vec (holder-vec h)) (x nil))
+             (handler-bind ((simple-condition (lambda (c) (declare (ignore c)) (setq x nil))))
+               (setq x (svref vec 0))
+               (maybe-signal flag)
+               (item-tag x)))))"
+       "(mk flet-safe funcall-flet-safe downward-safe
+         flet-branch-clobber labels-transitive-clobber nested-flet-clobber
+         passed-flet-clobber downward-clobber downward-indirect-clobber mvcall-clobber
+         flet-sibling-env-leak catch-linear-clobber dotimes-zero-result-leak handler-bind-call-clobber)"
+       "((mk ()) (flet-safe (holder fixnum)) (funcall-flet-safe (holder fixnum))
+         (downward-safe (holder fixnum)) (flet-branch-clobber (holder fixnum))
+         (labels-transitive-clobber (holder fixnum)) (nested-flet-clobber (holder fixnum))
+         (passed-flet-clobber (holder fixnum)) (downward-clobber (holder fixnum))
+         (downward-indirect-clobber (holder fixnum)) (mvcall-clobber (holder fixnum))
+         (flet-sibling-env-leak (holder t)) (catch-linear-clobber (holder))
+         (dotimes-zero-result-leak (holder fixnum)) (handler-bind-call-clobber (holder t)))"
+       "(item-tag holder-vec)")
+    (flet ((sym (name) (find-symbol name package)))
+      (let* ((h (funcall (snowgrave:unit-function unit (sym "MK"))))
+             (vrole (fixture-read package "((holder vec))"))
+             (b-flet (snowgrave:bind-entry unit (sym "FLET-SAFE") (list h 1) :roles vrole))
+             (b-fun (snowgrave:bind-entry unit (sym "FUNCALL-FLET-SAFE") (list h 1) :roles vrole))
+             (b-down (snowgrave:bind-entry unit (sym "DOWNWARD-SAFE") (list h 1) :roles vrole)))
+        (snowgrave:call-with-poisoned-selectors
+         unit
+         (lambda ()
+           (check (equal '(:hit 2) (multiple-value-list (funcall b-flet)))
+                  "Unmodified loop var did not survive unrelated FLET call")
+           (check (equal '(:hit 2) (multiple-value-list (funcall b-fun)))
+                  "Unmodified loop var did not survive unrelated FUNCALL #'FLET")
+           (check (equal '(:hit 4) (multiple-value-list (funcall b-down)))
+                  "Unmodified loop var did not survive unrelated downward closure")))
+        (dolist (case '(("FLET-BRANCH-CLOBBER" "FLET clobber inside WHEN" (1))
+                        ("LABELS-TRANSITIVE-CLOBBER" "Transitive LABELS clobber" (1))
+                        ("NESTED-FLET-CLOBBER" "Nested FLET clobber" (1))
+                        ("PASSED-FLET-CLOBBER" "Mutating closure passed to FLET" (1))
+                        ("DOWNWARD-CLOBBER" "Downward lambda direct clobber" (1))
+                        ("DOWNWARD-INDIRECT-CLOBBER" "Downward lambda calling mutating FLET" (1))
+                        ("MVCALL-CLOBBER" "MULTIPLE-VALUE-CALL lambda clobber" (1))
+                        ("FLET-SIBLING-ENV-LEAK" "Sibling FLET shared-env leak" (nil))
+                        ("CATCH-LINEAR-CLOBBER" "CATCH nonlinear clobber" nil)
+                        ("DOTIMES-ZERO-RESULT-LEAK" "DOTIMES result-form leak" (0))
+                        ("HANDLER-BIND-CALL-CLOBBER" "HANDLER-BIND call clobber" (t))))
+          (check-signals (snowgrave:snowgrave-error :configuration-dispatch)
+            (snowgrave:bind-entry unit (sym (first case)) (cons h (third case)) :roles vrole)
+            "~A failed to widen :nonlinear variable" (second case)))))))

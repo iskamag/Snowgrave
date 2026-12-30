@@ -157,7 +157,9 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
     (let* ((forms (mapcar (lambda (form) (open-definition build form)) (build-forms build)))
            (literals (literal-definition build :open)))
       (emit-open-record-helpers build)
-      (when literals (compile-definition literals))
+      (when literals
+        (compile-definition `(declaim (type simple-vector ,(build-open-literal-name build))))
+        (compile-definition literals))
       (dolist (form forms) (when form (compile-definition form))))))
 
 (defun generate-closed-source (build)
@@ -165,6 +167,7 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
     (prepare-records build)
     (scan-usage build)
     (assign-record-bound-bits build)
+    (mark-immutable-record-slots build)
     (emit-form build
                `(define-condition ,(closed-name build '%program-error)
                     (simple-condition program-error) ()))
@@ -195,11 +198,14 @@ Any call into a poisoned selector signals SNOWGRAVE-ERROR with feature :SELECTOR
     (emit-generics build)
     (emit-functions build)
     (let ((literals (literal-definition build :closed))
+          (literal-name (build-closed-literal-name build))
           (specials (loop for form in (build-forms build)
                           when (member (first form) '(defvar defparameter))
                           collect (closed-name build (second form)))))
       (append (when specials (list (list 'declaim (cons 'special specials))))
-              (when literals (list literals))
+              (when literals
+                (list `(declaim (type simple-vector ,literal-name))
+                      literals))
               (nreverse (build-generated build))))))
 
 (defun make-unit-metadata (build)

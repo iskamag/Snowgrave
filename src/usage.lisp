@@ -8,7 +8,10 @@
   (operations (make-hash-table :test #'eq))
   (slots (make-hash-table :test #'equal))
   (computed (make-hash-table :test #'eq))
-  (flags (make-hash-table :test #'eq)))
+  (flags (make-hash-table :test #'eq))
+  (mutated-slots (make-hash-table :test #'eq))
+  (mutated-class-slots (make-hash-table :test #'equal))
+  (computed-mutation nil :type boolean))
 
 (defun usage-mark-operation (usage operation)
   (setf (gethash operation (usage-operations usage)) t))
@@ -71,6 +74,12 @@
       (usage-mark-slot usage operation (second operand))
       (usage-mark-computed usage operation)))
 
+(defun scan-slot-mutation-operand (build usage operand)
+  (if (and (quoted operand) (symbolp (second operand))
+           (known-record-slot-p build (second operand)))
+      (setf (gethash (second operand) (usage-mutated-slots usage)) t)
+      (setf (usage-computed-mutation usage) t)))
+
 (defun scan-usage-form (build usage form)
   (when (consp form)
     (let ((operator (first form)))
@@ -90,6 +99,7 @@
          (loop for (place value) on (rest form) by #'cddr
                do (if (and (consp place) (eq (first place) 'slot-value))
                       (progn (scan-slot-operand build usage :write (third place))
+                             (scan-slot-mutation-operand build usage (third place))
                              (scan-usage-list build usage (rest place)))
                       (scan-usage-form build usage place))
                   (scan-usage-form build usage value)))
@@ -97,6 +107,17 @@
          (scan-slot-operand build usage (ecase operator (slot-value :read) (slot-boundp :boundp)
                                                      (slot-makunbound :unbind))
                             (third form))
+         (when (eq operator 'slot-makunbound)
+           (scan-slot-mutation-operand build usage (third form)))
+         (scan-usage-list build usage (rest form)))
+        ((eq operator 'check-type)
+         (when (and (consp (second form)) (eq (first (second form)) 'slot-value))
+           (scan-slot-mutation-operand build usage (third (second form))))
+         (scan-usage-list build usage (rest form)))
+        ((eq operator 'assert)
+         (dolist (place (third form))
+           (when (and (consp place) (eq (first place) 'slot-value))
+             (scan-slot-mutation-operand build usage (third place))))
          (scan-usage-list build usage (rest form)))
         ((eq operator 'make-instance)
          ;; A literal owned class reaches its constructor without the class table.
@@ -119,16 +140,19 @@
 (defun scan-class-accessors (build usage)
   (dolist (form (build-forms build))
     (when (eq (first form) 'defclass)
-      (dolist (slot (fourth form))
-        (when (consp slot)
-          (let ((name (first slot)))
-            (loop for (key value) on (rest slot) by #'cddr
-                  do (case key
-                       (:reader (usage-mark-slot usage :read name))
-                       (:accessor (usage-mark-slot usage :read name)
-                                  (usage-mark-slot usage :write name))
-                       (:writer (usage-mark-slot usage :write name))
-                       (:initform (scan-usage-form build usage value))))))))))
+      (let ((class-name (second form)))
+        (dolist (slot (fourth form))
+          (when (consp slot)
+            (let ((name (first slot)))
+              (loop for (key value) on (rest slot) by #'cddr
+                    do (case key
+                         (:reader (usage-mark-slot usage :read name))
+                         (:accessor (usage-mark-slot usage :read name)
+                                    (usage-mark-slot usage :write name)
+                                    (setf (gethash (cons class-name name) (usage-mutated-class-slots usage)) t))
+                         (:writer (usage-mark-slot usage :write name)
+                                  (setf (gethash (cons class-name name) (usage-mutated-class-slots usage)) t))
+                         (:initform (scan-usage-form build usage value)))))))))))
 
 (defun scan-class-defaults (build usage)
   (dolist (form (build-forms build))
@@ -183,6 +207,21 @@
     (scan-constructor-writes build usage)
     (scan-read-writers build usage)
     (setf (build-usage build) usage)))
+
+(defun mark-immutable-record-slots (build)
+  "Mark each effective slot that has no writer, SETF SLOT-VALUE, SLOT-MAKUNBOUND,
+CHECK-TYPE/ASSERT slot place, or computed slot mutation anywhere in the closed unit."
+  (let ((usage (build-usage build)))
+    (dolist (description (build-layouts build))
+      (let ((cpl (class-description-cpl description)))
+        (dolist (slot (class-description-slots description))
+          (let ((name (slot-description-name slot)))
+            (setf (slot-description-immutable-p slot)
+                  (and (not (usage-computed-mutation usage))
+                       (not (gethash name (usage-mutated-slots usage)))
+                       (not (some (lambda (anc)
+                                    (gethash (cons anc name) (usage-mutated-class-slots usage)))
+                                  cpl))))))))))
 
 (defun usage-needs-metadata-p (usage)
   "The logical class table is the only route to a non-literal class operand."

@@ -22,6 +22,8 @@
     (record-bound-and-downward-closure-tests)
     (configuration-v21-refinement-tests)
     (dotimes-unroll-and-values-tests)
+    (auto-inferred-roles-tests)
+    (capture-scoped-nonlinear-tests)
     (configured-accessor-tests)
     (portable-source-tests)
     (declaim-and-destructuring-tests)

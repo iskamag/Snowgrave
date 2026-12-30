@@ -2,7 +2,7 @@
 
 ;;; A binding keeps its admitted facts; a generation owns only compiled code.
 ;;; Returned bridges never change identity when cold publication replaces code.
-(defstruct configured-binding name entry arguments roles fields vector-roles generation)
+(defstruct configured-binding name entry arguments roles fields inferred-roles inferred-fields vector-roles vector-snapshots generation)
 (defstruct configured-generation package function mutations)
 
 ;; Keep post-commit housekeeping behind its own callable boundary.
@@ -83,6 +83,8 @@
          (configuration (make-configuration
                          :unit unit :roles (configured-binding-roles binding)
                          :fields (configured-binding-fields binding)
+                         :inferred-roles (configured-binding-inferred-roles binding)
+                         :inferred-fields (configured-binding-inferred-fields binding)
                          :vector-roles (configured-binding-vector-roles binding)
                          :write-fields write-fields
                          :entry (intern "%IMPLEMENTATION" package)))
@@ -110,11 +112,37 @@
                          (some (lambda (owner) (member owner (mutation-dependency-owners dependency) :test #'eq))
                                owners)))))
 
+(defun snapshot-vector-roles (vector-roles)
+  (let ((snap (make-hash-table :test #'eq)))
+    (maphash (lambda (vec types)
+               (declare (ignore types))
+               (setf (gethash vec snap) (copy-seq vec)))
+             vector-roles)
+    snap))
+
+(defun same-vector-roles-p (left right left-snaps right-snaps)
+  (and (= (hash-table-count left) (hash-table-count right))
+       (loop for vec being the hash-keys of left using (hash-value types)
+             for other = (gethash vec right)
+             for ls = (and left-snaps (gethash vec left-snaps))
+             for rs = (and right-snaps (gethash vec right-snaps))
+             always (and other
+                         (= (length types) (length other))
+                         (every (lambda (ty) (member ty other :test #'equal)) types)
+                         ls rs (= (length ls) (length rs))
+                         (every #'eq ls rs)))))
+
 (defun same-configured-recipe-p (left right)
   (let ((a (configured-binding-arguments left)) (b (configured-binding-arguments right)))
     (and (equal (configured-binding-entry left) (configured-binding-entry right))
          (= (length a) (length b)) (every #'eq a b)
-         (same-configuration-roles-p (configured-binding-roles left) (configured-binding-roles right)))))
+         (same-configuration-roles-p (configured-binding-roles left) (configured-binding-roles right))
+         (same-configuration-roles-p (configured-binding-inferred-roles left)
+                                     (configured-binding-inferred-roles right))
+         (same-vector-roles-p (configured-binding-vector-roles left)
+                              (configured-binding-vector-roles right)
+                              (configured-binding-vector-snapshots left)
+                              (configured-binding-vector-snapshots right)))))
 
 (defun reusable-configuration-generation (unit binding changed)
   ;; Live implementations already reflect every published seal affecting them.
@@ -135,7 +163,7 @@
          (definitions (append (loop for (recipe generation) in generations
                                     collect (list (configured-binding-name recipe)
                                                   (configured-generation-function generation)))
-                              (loop for (name original function) in wrappers
+                              (loop for (name nil function) in wrappers
                                     collect (list name function))))
          (old-definitions (loop for (name) in definitions
                                 collect (list name (and (fboundp name) (fdefinition name)))))
@@ -192,7 +220,10 @@ function is host-local and has no independent configured-image export."
          (binding (make-configured-binding
                    :name (intern "%BOUND-ENTRY" package) :entry entry :arguments (copy-list arguments)
                    :roles (configuration-roles configuration) :fields (configuration-fields configuration)
-                   :vector-roles (configuration-vector-roles configuration)))
+                   :inferred-roles (configuration-inferred-roles configuration)
+                   :inferred-fields (configuration-inferred-fields configuration)
+                   :vector-roles (configuration-vector-roles configuration)
+                   :vector-snapshots (snapshot-vector-roles (configuration-vector-roles configuration))))
          (generations nil) (compiled nil) (staged nil) (success nil))
     (unwind-protect
          (progn

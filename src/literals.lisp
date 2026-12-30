@@ -35,7 +35,7 @@
                                 (gethash value index) position)
                           (cond ((consp value) (enter (car value)) (enter (cdr value)))
                                 ((simple-vector-p value) (map nil #'enter value))))
-                        `(aref ,name ,position)))
+                        `(svref ,name ,position)))
                      ((or (null value) (symbolp value) (numberp value) (characterp value)) `',value)
                      (t (unsupported :literal "Unsupported literal representation ~S." (type-of value))))))
       (enter object))))

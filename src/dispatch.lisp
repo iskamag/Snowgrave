@@ -313,14 +313,28 @@
                                               for seen downfrom (length supplied)
                                               collect `(,present ,seen))
                                       (t 0))))))
-         (let ((,cell-index ,(generic-cell-index-form build axes abi)))
-           (case ,cell-index
-             ,@(mapcar (lambda (clause)
-                         (cons (generic-clause-indices clause) (generic-clause-body clause)))
-                       clauses)
-             (otherwise
-              ,(no-applicable-method-form
-                build generic (if arguments arguments `(append ,(call-abi-list abi) ,overflow))))))))))
+        (let ((,cell-index ,(generic-cell-index-form build axes abi)))
+          ,(let* ((total-cells (reduce #'* axes :key #'length :initial-value 1))
+                  (large-clause-p (some (lambda (c) (> (length (generic-clause-indices c)) 16)) clauses)))
+             (if (and large-clause-p (plusp total-cells))
+                 (let* ((miss-tag (length clauses))
+                        (table (make-array total-cells :initial-element miss-tag)))
+                   (loop for clause in clauses for tag from 0 do
+                     (dolist (idx (generic-clause-indices clause))
+                       (setf (svref table idx) tag)))
+                   `(case (svref ',table ,cell-index)
+                      ,@(loop for clause in clauses for tag from 0
+                              collect (cons tag (generic-clause-body clause)))
+                      (otherwise
+                       ,(no-applicable-method-form
+                         build generic (if arguments arguments `(append ,(call-abi-list abi) ,overflow))))))
+                 `(case ,cell-index
+                    ,@(mapcar (lambda (clause)
+                                (cons (generic-clause-indices clause) (generic-clause-body clause)))
+                              clauses)
+                    (otherwise
+                     ,(no-applicable-method-form
+                       build generic (if arguments arguments `(append ,(call-abi-list abi) ,overflow))))))))))))
 
 (defun emit-one-generic (build generic)
   (let* ((gf (validate-generic-methods build generic (generic-open-function build generic)))

@@ -177,7 +177,8 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                                       (append operands (list new)) (append operand-facts (list fact)))
               (push (cons (first place) operands) pairs)
               (push new pairs)
-              (setf result fact))))
+              (setf result fact)
+              (widen-nonlinear-in-place environment *dynamic-handler-assigned*))))
     (values `(setf ,@(nreverse pairs)) result)))
 
 (defun specialize-multiple-value-bind-form (configuration form environment)
@@ -230,10 +231,13 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                     (not (assoc callee *callback-arguments*)) (not (assoc callee *callback-keywords*)))
                (audit-callable-transfer configuration (make-fact :callable callee) 'multiple-value-call)
                (audit-native-callbacks configuration callee new argument-facts)
+               (widen-nonlinear-in-place environment *dynamic-handler-assigned*)
                (values `(multiple-value-call (progn ,function (function ,callee)) ,@new) (make-fact)))
               ((lambda-source-p callee)
                (multiple-value-bind (lambda-form result)
-                   (specialize-lambda-source configuration (lambda-source-form callee) (lambda-source-environment callee))
+                   (specialize-lambda-source configuration (lambda-source-form callee)
+                                             (copy-lexical-facts (lambda-source-environment callee)))
+                 (widen-nonlinear-in-place environment (call-assigned-variables callee argument-facts))
                  (values `(multiple-value-call (function ,lambda-form) ,@new) result)))
               (t (unsupported :configuration-indirect-call "Unresolved multiple-value call: ~S." form)))))))
 
@@ -245,7 +249,10 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
       (return-from specialize-funcall-form
         (multiple-value-bind (arguments facts)
             (specialize-arguments configuration (cddr form) environment)
-          (specialize-local-call configuration local arguments facts))))
+          (multiple-value-bind (call result)
+              (specialize-local-call configuration local arguments facts)
+            (widen-nonlinear-in-place environment (call-assigned-variables local facts))
+            (values call result)))))
     (multiple-value-bind (function fact) (specialize-form configuration operand environment)
       (multiple-value-bind (arguments facts) (specialize-arguments configuration (cddr form) environment)
         (let ((callee (fact-function-designator fact)))
@@ -255,10 +262,20 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                                             (and (fact-callable fact) environment)))
                     ((lambda-source-p callee)
                      (specialize-lambda-call configuration (rest (lambda-source-form callee)) arguments facts
-                                             (lambda-source-environment callee)))
+                                             (copy-lexical-facts (lambda-source-environment callee))))
                     ((local-source-p callee)
                      (specialize-local-call configuration callee arguments facts))
                     (t (unsupported :configuration-indirect-call "Unresolved or escaping lexical function value.")))
+            (widen-nonlinear-in-place
+             environment
+             (cond ((or (lambda-source-p callee) (local-source-p callee))
+                    (call-assigned-variables callee facts))
+                   ((and callee (function-name-p callee))
+                    (call-assigned-variables
+                     (and (fact-callable fact)
+                          (cdr (assoc callee (env-functions environment) :test #'equal)))
+                     facts))
+                   (t :all)))
             ;; Preserve effects in the function operand before argument evaluation.
             (values (if (or (symbolp operand) (and (consp operand) (eq (first operand) 'function)))
                         call `(progn ,function ,call)) result)))))))
@@ -382,41 +399,79 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
        (when (and var (or pos neg))
          (list (list var pos neg)))))))
 
-(defun branch-may-invoke-closure-p (form environment)
-  ;; Conservative check: could FORM invoke a lexical closure or non-local
-  ;; control flow that might mutate a :nonlinear lexical variable?
-  (let ((found nil))
-    (labels ((walk (node)
-               (when found (return-from walk))
+(defun branch-closure-assigned-variables (form environment)
+  "Conservatively collect lexical variables that closures or local functions
+invoked in FORM may assign. Returns a list of variable names, or :ALL when
+opaque indirect calls or non-local control constructs appear."
+  (let ((result *dynamic-handler-assigned*))
+    (labels ((add (vars)
+               (setf result (merge-assigned-vars result vars)))
+             (walk-ll (ll)
+               (dolist (item ll)
+                 (when (and (consp item) (consp (rest item)))
+                   (walk (second item)))))
+             (walk (node)
+               (when (eq result :all) (return-from walk))
                (cond
                  ((symbolp node)
                   (let ((fact (env-variable-fact environment node)))
-                    (when (and fact
-                               (or (fact-callable fact)
-                                   (fact-owned-callable fact)
-                                   (downward-closure-fact-p fact)
-                                   (and (not (eq (fact-type fact) t))
-                                        (subtypep (fact-type fact) 'function))))
-                      (setf found t))))
+                    (when fact
+                      (cond ((downward-closure-fact-p fact)
+                             (add (callable-assigned-variables (fact-callable fact))))
+                            ((and (fact-callable fact) (function-name-p (fact-callable fact)))
+                             nil)
+                            ((or (fact-callable fact)
+                                 (fact-owned-callable fact)
+                                 (and (not (eq (fact-type fact) t))
+                                      (subtypep (fact-type fact) 'function)))
+                             (setf result :all))))))
                  ((consp node)
                   (let ((head (first node)))
                     (case head
                       ((quote load-time-value declare) nil)
-                      ((apply lambda tagbody go flet labels
+                      ((apply tagbody go catch throw unwind-protect
                         handler-bind handler-case restart-bind restart-case)
-                       (setf found t))
+                       (setf result :all))
+                      (lambda
+                       (add (callable-assigned-variables
+                             (make-lambda-source :form node :environment environment))))
+                      ((flet labels)
+                       (add (assigned-source-variables node))
+                       (dolist (fn (second node))
+                         (walk-ll (second fn))
+                         (dolist (sub (cddr fn)) (walk sub)))
+                       (dolist (sub (cddr node)) (walk sub)))
                       (function
                        (let ((target (second node)))
-                         (when (or (and (consp target) (eq (first target) 'lambda))
-                                   (assoc target (env-functions environment) :test #'equal))
-                           (setf found t))))
+                         (cond ((and (consp target) (eq (first target) 'lambda))
+                                (add (callable-assigned-variables
+                                      (make-lambda-source :form target :environment environment))))
+                               ((function-name-p target)
+                                (let ((local (cdr (assoc target (env-functions environment) :test #'equal))))
+                                  (when local
+                                    (add (callable-assigned-variables local))))))))
                       (funcall
                        (let ((callee (second node)))
-                         (if (and (consp callee) (eq (first callee) 'function)
-                                  (function-name-p (second callee))
-                                  (not (assoc (second callee) (env-functions environment) :test #'equal)))
-                             (dolist (sub (cddr node)) (walk sub))
-                             (setf found t))))
+                         (cond
+                           ((and (consp callee) (eq (first callee) 'function)
+                                 (function-name-p (second callee)))
+                            (let ((local (cdr (assoc (second callee) (env-functions environment) :test #'equal))))
+                              (when local (add (callable-assigned-variables local))))
+                            (dolist (sub (cddr node)) (walk sub)))
+                           ((and (consp callee) (eq (first callee) 'function)
+                                 (consp (second callee)) (eq (first (second callee)) 'lambda))
+                            (add (callable-assigned-variables
+                                  (make-lambda-source :form (second callee) :environment environment)))
+                            (dolist (sub (cddr node)) (walk sub)))
+                           ((symbolp callee)
+                            (let ((fact (env-variable-fact environment callee)))
+                              (cond ((and fact (downward-closure-fact-p fact))
+                                     (add (callable-assigned-variables (fact-callable fact)))
+                                     (dolist (sub (cddr node)) (walk sub)))
+                                    ((and fact (fact-callable fact) (function-name-p (fact-callable fact)))
+                                     (dolist (sub (cddr node)) (walk sub)))
+                                    (t (setf result :all)))))
+                           (t (setf result :all)))))
                       ((let let*)
                        (dolist (binding (second node))
                          (when (consp binding) (walk (second binding))))
@@ -441,22 +496,34 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                       (block
                        (dolist (sub (cddr node)) (walk sub)))
                       (otherwise
-                       (when (or (consp head)
-                                 (assoc head (env-functions environment) :test #'equal))
-                         (setf found t))
+                       (cond ((and (consp head) (eq (first head) 'lambda))
+                              (add (callable-assigned-variables
+                                    (make-lambda-source :form head :environment environment))))
+                             ((consp head) (setf result :all))
+                             ((function-name-p head)
+                              (let ((local (cdr (assoc head (env-functions environment) :test #'equal))))
+                                (when local (add (callable-assigned-variables local))))))
                        (dolist (sub (rest node)) (walk sub)))))))))
       (walk form))
-    found))
+    result))
 
-(defun restore-nonlinear-variables (base-vars branch-vars)
+(defun restore-nonlinear-variables (base-vars branch-vars &optional assigned-vars)
   (loop for item in branch-vars
         for base = (find (env-binding-id item) base-vars :key #'env-binding-id :test #'eq)
         collect (if (and base (eq (fact-mutable (env-binding-fact base)) :nonlinear))
-                    base
+                    (if (member (env-binding-name base) assigned-vars :test #'eq)
+                        (let ((declared (fact-declared-type (env-binding-fact base))))
+                          (make-env-binding
+                           :name (env-binding-name base)
+                           :id (env-binding-id base)
+                           :fact (make-fact :type declared
+                                            :mutable :nonlinear
+                                            :declared-type declared)))
+                        base)
                     item)))
 
 (defun refine-branch-environment (configuration environment var type
-                                  &key known value branch-form test-may-invoke-closure)
+                                  &key known value branch-form test-closure-assigned)
   (let* ((copy (copy-lexical-facts environment))
          (binding (env-lookup copy var))
          (old (and binding (env-binding-fact binding))))
@@ -464,9 +531,9 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                (not (special-variable-p configuration var))
                (or (not (eq (fact-mutable old) :nonlinear))
                    (and branch-form
-                        (not test-may-invoke-closure)
+                        (not (var-in-assigned-p var test-closure-assigned))
                         (not (member var (assigned-source-variables branch-form) :test #'eq))
-                        (not (branch-may-invoke-closure-p branch-form environment)))))
+                        (not (var-in-assigned-p var (branch-closure-assigned-variables branch-form environment))))))
       (let ((new-type (refined-fact-type old type)))
         (when (and new-type (not (subtypep new-type nil)))
           (env-update copy var
@@ -511,7 +578,7 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
         (t
          (let* ((base-vars (env-variables environment))
                 (test-assigned (assigned-source-variables (second form)))
-                (test-may-invoke-closure (branch-may-invoke-closure-p (second form) environment))
+                (test-closure-assigned (branch-closure-assigned-variables (second form) environment))
                 (refinements (remove-if (lambda (item) (member (first item) test-assigned :test #'eq))
                                         (collect-test-refinements configuration (second form) environment)))
                 (then-env (copy-lexical-facts environment))
@@ -522,24 +589,30 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                  (setf then-env (refine-branch-environment configuration then-env var pos
                                                            :known (eq pos 'null) :value nil
                                                            :branch-form (third form)
-                                                           :test-may-invoke-closure test-may-invoke-closure)))
+                                                           :test-closure-assigned test-closure-assigned)))
                (when neg
                  (setf else-env (refine-branch-environment configuration else-env var neg
                                                            :known (eq neg 'null) :value nil
                                                            :branch-form (fourth form)
-                                                           :test-may-invoke-closure test-may-invoke-closure)))))
+                                                           :test-closure-assigned test-closure-assigned)))))
            (multiple-value-bind (yes left) (specialize-form configuration (third form) then-env)
              (multiple-value-bind (no right) (specialize-form configuration (fourth form) else-env)
                (let ((then-div (form-diverges-p (third form) then-env))
                      (else-div (form-diverges-p (fourth form) else-env)))
                  (cond
                    ((and else-div (not then-div))
-                    (setf (env-variables environment)
-                          (restore-nonlinear-variables base-vars (env-variables then-env)))
+                    (let ((then-assigned (assigned-source-variables (third form))))
+                      (setf (env-variables environment)
+                            (restore-nonlinear-variables base-vars (env-variables then-env) then-assigned))
+                      (widen-nonlinear-in-place environment
+                                                (branch-closure-assigned-variables (third form) then-env)))
                     (values `(if ,test ,yes ,no) left))
                    ((and then-div (not else-div))
-                    (setf (env-variables environment)
-                          (restore-nonlinear-variables base-vars (env-variables else-env)))
+                    (let ((else-assigned (assigned-source-variables (fourth form))))
+                      (setf (env-variables environment)
+                            (restore-nonlinear-variables base-vars (env-variables else-env) else-assigned))
+                      (widen-nonlinear-in-place environment
+                                                (branch-closure-assigned-variables (fourth form) else-env)))
                     (values `(if ,test ,yes ,no) right))
                    (t
                     (let ((assigned (append (assigned-source-variables (third form))
@@ -549,7 +622,12 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                               (env-join-variables configuration base-vars
                                                   (env-variables then-env)
                                                   (env-variables else-env)
-                                                  assigned))))
+                                                  assigned)))
+                      (widen-nonlinear-in-place
+                       environment
+                       (merge-assigned-vars
+                        (branch-closure-assigned-variables (third form) then-env)
+                        (branch-closure-assigned-variables (fourth form) else-env))))
                     (values `(if ,test ,yes ,no) (fact-union configuration left right)))))))))))))
 
 (defun specialize-dotimes-form (configuration form environment)
@@ -651,7 +729,7 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                                                       (progn (setf tag-env (copy-lexical-facts loop-env)) item)
                                                       (specialize-form configuration item tag-env)))
                                                 exec)))
-                              (specialize-body configuration (append decls exec) loop-env)))
+                              (specialize-body configuration (append decls exec) (copy-lexical-facts loop-env))))
                         (res-env (copy-lexical-facts loop-env)))
                    (multiple-value-bind (res-src res-fact)
                        (if result-supplied-p
@@ -714,12 +792,15 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
              do (multiple-value-bind (new fact) (specialize-form configuration value environment)
                   (audit-callable-transfer configuration fact 'setq)
                   (let ((old (env-variable-fact environment name)))
-                    (when (and old (eq (fact-mutable old) :linear))
+                    (when (and old
+                               (or (eq (fact-mutable old) :linear)
+                                   (and (eq (fact-mutable old) :nonlinear)
+                                        (not (special-variable-p configuration name)))))
                       (let ((declared (fact-declared-type old)))
                         (env-update environment name
                                     (make-fact :type (refined-type (fact-type fact) declared)
                                                :owned-callable (fact-owned-callable fact)
-                                               :mutable :linear
+                                               :mutable (fact-mutable old)
                                                :declared-type declared)))))
                   (push `(setq ,name ,new) forms) (setf result fact)))
        (values `(progn ,@(nreverse forms)) result)))
@@ -727,12 +808,17 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
     ((progn locally)
      (multiple-value-bind (body fact) (specialize-body configuration (rest form) environment)
        (values (cons (first form) body) fact)))
-    ((dotimes %dotimes) (specialize-dotimes-form configuration form environment))
+    ((dotimes %dotimes)
+     (multiple-value-bind (res fact) (specialize-dotimes-form configuration form environment)
+       (widen-nonlinear-in-place environment)
+       (values res fact)))
     (block
      (let* ((bname (second form))
             (cell (cons bname nil))
             (*block-return-facts* (cons cell *block-return-facts*)))
        (multiple-value-bind (body fact) (specialize-body configuration (cddr form) environment)
+         (when (source-return-p bname (cddr form))
+           (widen-nonlinear-in-place environment))
          (let* ((returned (cdr cell))
                 (fallthrough-div (some (lambda (sub) (form-diverges-p sub environment))
                                        (nth-value 1 (body-parts (cddr form)))))
@@ -752,7 +838,9 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
     (catch
      (multiple-value-bind (tag tag-fact) (specialize-form configuration (second form) environment)
        (audit-callable-transfer configuration tag-fact 'catch)
-       (multiple-value-bind (body fact) (specialize-body configuration (cddr form) environment)
+       (multiple-value-bind (body fact)
+           (specialize-body configuration (cddr form) (widen-nonlinear-bindings environment))
+         (widen-nonlinear-in-place environment)
          (values `(catch ,tag ,@body) (make-fact :owned-callable (fact-owned-callable fact))))))
     (throw
      (multiple-value-bind (tag tag-fact) (specialize-form configuration (second form) environment)
@@ -762,16 +850,19 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
          (values `(throw ,tag ,val) (make-fact)))))
     (go (values form (make-fact)))
     (tagbody
-     (let ((block-env (copy-lexical-facts environment)))
-       (values `(tagbody ,@(mapcar (lambda (node)
-                                     (if (atom node)
-                                         (progn (setf block-env (copy-lexical-facts environment)) node)
-                                         (specialize-form configuration node block-env)))
-                                   (rest form)))
-               (literal-fact nil))))
+     (let* ((entry-env (widen-nonlinear-bindings environment))
+            (block-env (copy-lexical-facts environment))
+            (forms (mapcar (lambda (node)
+                             (if (atom node)
+                                 (progn (setf block-env (copy-lexical-facts entry-env)) node)
+                                 (specialize-form configuration node block-env)))
+                           (rest form))))
+       (widen-nonlinear-in-place environment)
+       (values `(tagbody ,@forms) (literal-fact nil))))
     (unwind-protect
      (multiple-value-bind (new fact)
-         (specialize-form configuration (second form) (copy-lexical-facts environment))
+         (specialize-form configuration (second form) (widen-nonlinear-bindings environment))
+       (widen-nonlinear-in-place environment)
        (values `(unwind-protect ,new
                   ,@(mapcar (lambda (node) (specialize-form configuration node environment))
                             (cddr form)))
@@ -788,64 +879,154 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
      (let ((test (specialize-form configuration (second form) environment)))
        (multiple-value-bind (data facts) (specialize-arguments configuration (cdddr form) environment)
          (audit-native-callbacks configuration 'assert data facts)
+         (widen-nonlinear-in-place environment *dynamic-handler-assigned*)
          (values `(assert ,test nil ,@data) (literal-fact nil)))))
     (check-type
      (let ((place (specialize-form configuration (second form) environment)))
+       ;; CHECK-TYPE may signal TYPE-ERROR with a STORE-VALUE restart mutating PLACE
+       ;; and/or invoking active dynamic handlers.
+       (when (symbolp (second form))
+         (let ((old (env-variable-fact environment (second form))))
+           (when (and old (member (fact-mutable old) '(:linear :nonlinear) :test #'eq))
+             (let ((declared (fact-declared-type old)))
+               (env-update environment (second form)
+                           (make-fact :type declared
+                                      :mutable (fact-mutable old)
+                                      :declared-type declared))))))
+       (widen-nonlinear-in-place environment *dynamic-handler-assigned*)
        (values `(check-type ,place ,(third form) ,@(cdddr form)) (literal-fact nil))))
     (handler-case
-     (multiple-value-bind (expr expr-fact)
-         (specialize-form configuration (second form) (copy-lexical-facts environment))
-       (let ((result-fact expr-fact) (clauses nil))
-         (dolist (clause (cddr form))
-           (destructuring-bind (type lambda-list &rest body) clause
-             (multiple-value-bind (new-ll inner)
-                 (specialize-clause-lambda-list configuration lambda-list environment
-                                                :default-type (if (eq type :no-error) t type))
-               (multiple-value-bind (new-body clause-fact)
-                   (specialize-body configuration body inner)
-                 (setf result-fact (fact-union configuration result-fact clause-fact))
-                 (push `(,type ,new-ll ,@new-body) clauses)))))
-         (values `(handler-case ,expr ,@(nreverse clauses)) result-fact))))
+     (let ((safe-env (widen-nonlinear-bindings environment)))
+       (multiple-value-bind (expr expr-fact)
+           (specialize-form configuration (second form) (copy-lexical-facts safe-env))
+         (let ((result-fact expr-fact) (clauses nil))
+           (dolist (clause (cddr form))
+             (destructuring-bind (type lambda-list &rest body) clause
+               (multiple-value-bind (new-ll inner)
+                   (specialize-clause-lambda-list configuration lambda-list (copy-lexical-facts safe-env)
+                                                  :default-type (if (eq type :no-error) t type))
+                 (multiple-value-bind (new-body clause-fact)
+                     (specialize-body configuration body inner)
+                   (setf result-fact (fact-union configuration result-fact clause-fact))
+                   (push `(,type ,new-ll ,@new-body) clauses)))))
+           (widen-nonlinear-in-place environment)
+           (values `(handler-case ,expr ,@(nreverse clauses)) result-fact)))))
     ((handler-bind restart-bind)
-     (let ((bindings
+     (let* ((handler-assigned nil)
+            (bindings
              (loop for (name fn . options) in (second form)
                    collect
                    (let ((new-fn
                            (cond ((and (consp fn) (eq (first fn) 'function)
                                        (consp (second fn)) (eq (first (second fn)) 'lambda))
-                                  (list 'function (specialize-lambda-source configuration (second fn) environment)))
+                                  (setf handler-assigned
+                                        (merge-assigned-vars
+                                         handler-assigned
+                                         (callable-assigned-variables
+                                          (make-lambda-source :form (second fn) :environment environment))))
+                                  (list 'function (specialize-lambda-source configuration (second fn)
+                                                                            (widen-nonlinear-bindings environment))))
                                  ((and (consp fn) (eq (first fn) 'lambda))
-                                  (list 'function (specialize-lambda-source configuration fn environment)))
+                                  (setf handler-assigned
+                                        (merge-assigned-vars
+                                         handler-assigned
+                                         (callable-assigned-variables
+                                          (make-lambda-source :form fn :environment environment))))
+                                  (list 'function (specialize-lambda-source configuration fn
+                                                                            (widen-nonlinear-bindings environment))))
                                  (t (multiple-value-bind (s f) (specialize-form configuration fn environment)
                                       (audit-callable-transfer configuration f (first form))
+                                      (setf handler-assigned
+                                            (merge-assigned-vars
+                                             handler-assigned
+                                             (if (downward-closure-fact-p f)
+                                                 (callable-assigned-variables (fact-callable f))
+                                                 :all)))
                                       s)))))
                      `(,name ,new-fn
                              ,@(loop for (key val) on options by #'cddr
-                                     append (list key (specialize-form configuration val environment))))))))
-       (multiple-value-bind (body fact) (specialize-body configuration (cddr form) environment)
+                                     append
+                                     (let ((new-opt
+                                             (cond ((and (consp val) (eq (first val) 'function)
+                                                         (consp (second val)) (eq (first (second val)) 'lambda))
+                                                    (setf handler-assigned
+                                                          (merge-assigned-vars
+                                                           handler-assigned
+                                                           (callable-assigned-variables
+                                                            (make-lambda-source :form (second val) :environment environment))))
+                                                    (list 'function (specialize-lambda-source configuration (second val)
+                                                                                              (widen-nonlinear-bindings environment))))
+                                                   ((and (consp val) (eq (first val) 'lambda))
+                                                    (setf handler-assigned
+                                                          (merge-assigned-vars
+                                                           handler-assigned
+                                                           (callable-assigned-variables
+                                                            (make-lambda-source :form val :environment environment))))
+                                                    (list 'function (specialize-lambda-source configuration val
+                                                                                              (widen-nonlinear-bindings environment))))
+                                                   (t (multiple-value-bind (sv sf) (specialize-form configuration val environment)
+                                                        (when (member key '(:test-function :interactive-function :report-function))
+                                                          (setf handler-assigned
+                                                                (merge-assigned-vars
+                                                                 handler-assigned
+                                                                 (if (downward-closure-fact-p sf)
+                                                                     (callable-assigned-variables (fact-callable sf))
+                                                                     :all))))
+                                                        sv)))))
+                                       (list key new-opt))))))))
+       (multiple-value-bind (body fact)
+           (let ((*dynamic-handler-assigned*
+                   (merge-assigned-vars *dynamic-handler-assigned* handler-assigned)))
+             (specialize-body configuration (cddr form) (widen-nonlinear-bindings environment)))
+         (widen-nonlinear-in-place environment)
          (values `(,(first form) ,bindings ,@body) fact))))
     (restart-case
-     (multiple-value-bind (expr expr-fact)
-         (specialize-form configuration (second form) (copy-lexical-facts environment))
-       (let ((result-fact expr-fact) (clauses nil))
-         (dolist (clause (cddr form))
-           (destructuring-bind (name lambda-list &rest rest-clause) clause
-             (let ((options nil) (body rest-clause))
-               (loop while (keywordp (first body))
-                     do (let ((key (pop body)) (val (pop body)))
-                          (push key options)
-                          (push (cond ((and (consp val) (eq (first val) 'lambda))
-                                       (specialize-lambda-source configuration val environment))
-                                      ((or (stringp val) (symbolp val)) val)
-                                      (t (specialize-form configuration val environment)))
-                                options)))
-               (multiple-value-bind (new-ll inner)
-                   (specialize-clause-lambda-list configuration lambda-list environment)
-                 (multiple-value-bind (new-body clause-fact)
-                     (specialize-body configuration body inner)
-                   (setf result-fact (fact-union configuration result-fact clause-fact))
-                   (push `(,name ,new-ll ,@(nreverse options) ,@new-body) clauses))))))
-         (values `(restart-case ,expr ,@(nreverse clauses)) result-fact))))
+     (let ((safe-env (widen-nonlinear-bindings environment))
+           (option-assigned nil))
+       ;; Collect variables assigned inside :test/:interactive/:report option lambdas
+       ;; before specializing the restartable form, since FIND-RESTART / INVOKE-RESTART
+       ;; can run those lambdas dynamically while evaluating (second form).
+       (dolist (clause (cddr form))
+         (let ((rest-clause (cddr clause)))
+           (loop while (keywordp (first rest-clause))
+                 do (let ((key (pop rest-clause)) (val (pop rest-clause)))
+                      (when (member key '(:test :interactive :report))
+                        (setf option-assigned
+                              (merge-assigned-vars
+                               option-assigned
+                               (cond ((and (consp val) (eq (first val) 'lambda))
+                                      (callable-assigned-variables
+                                       (make-lambda-source :form val :environment safe-env)))
+                                     ((and (consp val) (eq (first val) 'function)
+                                           (consp (second val)) (eq (first (second val)) 'lambda))
+                                      (callable-assigned-variables
+                                       (make-lambda-source :form (second val) :environment safe-env)))
+                                     ((or (stringp val) (symbolp val)) nil)
+                                     (t :all)))))))))
+       (multiple-value-bind (expr expr-fact)
+           (let ((*dynamic-handler-assigned*
+                   (merge-assigned-vars *dynamic-handler-assigned* option-assigned)))
+             (specialize-form configuration (second form) (copy-lexical-facts safe-env)))
+         (let ((result-fact expr-fact) (clauses nil))
+           (dolist (clause (cddr form))
+             (destructuring-bind (name lambda-list &rest rest-clause) clause
+               (let ((options nil) (body rest-clause))
+                 (loop while (keywordp (first body))
+                       do (let ((key (pop body)) (val (pop body)))
+                            (push key options)
+                            (push (cond ((and (consp val) (eq (first val) 'lambda))
+                                         (specialize-lambda-source configuration val safe-env))
+                                        ((or (stringp val) (symbolp val)) val)
+                                        (t (specialize-form configuration val safe-env)))
+                                  options)))
+                 (multiple-value-bind (new-ll inner)
+                     (specialize-clause-lambda-list configuration lambda-list (copy-lexical-facts safe-env))
+                   (multiple-value-bind (new-body clause-fact)
+                       (specialize-body configuration body inner)
+                     (setf result-fact (fact-union configuration result-fact clause-fact))
+                     (push `(,name ,new-ll ,@(nreverse options) ,@new-body) clauses))))))
+           (widen-nonlinear-in-place environment)
+           (values `(restart-case ,expr ,@(nreverse clauses)) result-fact)))))
     (lambda (specialize-function-reference-form configuration (list 'function form) environment))
     (multiple-value-bind (specialize-multiple-value-bind-form configuration form environment))
     (multiple-value-call (specialize-multiple-value-call-form configuration form environment))
@@ -864,4 +1045,8 @@ so host compilers (e.g. CCL) do not reject DYNAMIC-EXTENT/INLINE/FTYPE for inlin
                  (not (assoc (first form) (env-functions environment) :test #'equal)))
             (unsupported :configuration-form "Unexpanded configured macro ~S." form))
            (t (multiple-value-bind (arguments facts) (specialize-arguments configuration (rest form) environment)
-                (specialize-known-call configuration (first form) arguments facts environment)))))))
+                (multiple-value-bind (call result)
+                    (specialize-known-call configuration (first form) arguments facts environment)
+                  (let ((local (cdr (assoc (first form) (env-functions environment) :test #'equal))))
+                    (widen-nonlinear-in-place environment (call-assigned-variables local facts)))
+                  (values call result))))))))

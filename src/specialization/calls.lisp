@@ -254,6 +254,61 @@
                   (when (generic-plan-optional-count plan) (list (literal-fact supplied))) (list (literal-fact nil)))
           environment))))))
 
+(defun resolve-slot-role-rows (configuration field row receiver operation)
+  "Resolve applicable role rows for FIELD on RECEIVER.
+Returns (VALUES ROWS MODE) where MODE is :EXPLICIT, :INFERRED-KNOWN, :INFERRED-VECTOR, or NIL."
+  (let ((explicit (gethash field (configuration-fields configuration))))
+    (when explicit
+      (cond ((fact-known receiver)
+             (let ((match (assoc (fact-value receiver) explicit :test #'eq)))
+               (return-from resolve-slot-role-rows
+                 (values (if match (list match) explicit) :explicit))))
+            ((fact-role-values receiver)
+             (let ((matches (loop for owner in (fact-role-values receiver)
+                                  for match = (assoc owner explicit :test #'eq)
+                                  when match collect match)))
+               (return-from resolve-slot-role-rows
+                 (values (if (= (length matches) (length (fact-role-values receiver)))
+                             matches
+                             explicit)
+                         :explicit))))
+            (t
+             (return-from resolve-slot-role-rows (values explicit :explicit))))))
+  (let ((inferred (and (configuration-inferred-fields configuration)
+                       (gethash field (configuration-inferred-fields configuration)))))
+    (unless inferred
+      (return-from resolve-slot-role-rows (values nil nil)))
+    (cond
+      ((fact-known receiver)
+       (let ((match (assoc (fact-value receiver) inferred :test #'eq)))
+         (if match
+             (values (list match) :inferred-known)
+             (values nil nil))))
+      ((fact-role-values receiver)
+       (let* ((owners (remove-if-not (slot-case-predicate row) (fact-role-values receiver)))
+              (matches (loop for owner in owners
+                             for match = (assoc owner inferred :test #'eq)
+                             when match collect match)))
+         (if (and owners (= (length matches) (length owners)))
+             (values matches :inferred-known)
+             (values nil nil))))
+      ((and (eq operation :read) (fact-vector-role-values receiver))
+       (let* ((owners (remove-if-not (slot-case-predicate row) (fact-vector-role-values receiver)))
+              (matches (loop for owner in owners
+                             for match = (assoc owner inferred :test #'eq)
+                             when match collect match)))
+         (if (and owners (= (length matches) (length owners)))
+             (let* ((vals (remove-duplicates (loop for m in matches append (copy-list (cdr m)))))
+                    (types (remove-duplicates (mapcar #'generalized-role-type vals) :test #'equal)))
+               ;; Never constrain an all-NIL optional slot from vector elements; non-NIL
+               ;; immutable slots on explicit :ROLES component vectors get a fail-closed
+               ;; runtime bound+type check in CONFIGURED-SLOT-BODY.
+               (if (equal types '(null))
+                   (values nil nil)
+                   (values matches :inferred-vector)))
+             (values nil nil))))
+      (t (values nil nil)))))
+
 (defun specialize-slot-call (configuration plan arguments facts environment)
   (let* ((object-index (if (eq (slot-plan-operation plan) :write) 1 0))
          (type (fact-type (nth object-index facts)))
@@ -283,37 +338,45 @@
                                     (and (funcall (slot-case-predicate row) inst)
                                          (logbitp (slot-case-index row)
                                                   (funcall bound-acc inst))))
-                                  (fact-role-values receiver))))))
-           (body (configured-slot-body configuration plan row (fact-value receiver) (fact-known receiver)
-                                       bound-proven-p))
-           (roles (gethash (slot-case-field row) (configuration-fields configuration)))
-           (values (remove-duplicates (loop for row in roles append (copy-list (cdr row)))))
-           (result (case (slot-plan-operation plan)
-                     (:read (cond ((null roles)
-                                   (let ((type (cond ((not (eq (slot-case-value-type row) t))
-                                                      (slot-case-value-type row))
-                                                     ((and bound-proven-p
-                                                           (not (eq (slot-case-declared-type row) t)))
-                                                      (slot-case-declared-type row))
-                                                     (t t))))
-                                     (make-fact :type type)))
-                                  ;; A singleton role is an identity guarantee,
-                                  ;; unlike an ordinary mutable field's value.
-                                  ((null (rest values)) (literal-fact (first values)))
-                                  (t (let ((types (remove-duplicates
-                                                   (mapcar (lambda (value)
-                                                             (if (null value) 'null (class-name (class-of value))))
-                                                           values))))
-                                       (make-fact :type (if (null (rest types)) (first types) (cons 'or types))
-                                                  :role-values values)))))
-                     (:write (first facts))
-                     (:unbind (nth object-index facts))
-                     (otherwise (make-fact :type 'boolean)))))
-      (when unique
-        (setf body `(if (,(slot-case-predicate row) ,(slot-plan-object plan)) ,body
-                       (,(slot-plan-invalid plan) ,(slot-plan-object plan) ',(slot-plan-slot plan)))))
-      (values (specialize-lambda-call configuration (list (slot-plan-arguments plan) (canonical-source body)) arguments facts environment)
-              result))))
+                                  (fact-role-values receiver)))))))
+      (multiple-value-bind (roles role-mode)
+          (resolve-slot-role-rows configuration (slot-case-field row) row receiver
+                                  (slot-plan-operation plan))
+        (let* ((body (configured-slot-body configuration plan row roles role-mode
+                                           (fact-value receiver) (fact-known receiver)
+                                           bound-proven-p))
+               (values (remove-duplicates (loop for r in roles append (copy-list (cdr r)))))
+               (result (case (slot-plan-operation plan)
+                         (:read (cond ((null roles)
+                                       (let ((type (cond ((not (eq (slot-case-value-type row) t))
+                                                          (slot-case-value-type row))
+                                                         ((and bound-proven-p
+                                                               (not (eq (slot-case-declared-type row) t)))
+                                                          (slot-case-declared-type row))
+                                                         (t t))))
+                                         (make-fact :type type)))
+                                      ((eq role-mode :inferred-vector)
+                                       (let ((types (remove-duplicates
+                                                     (mapcar #'generalized-role-type values)
+                                                     :test #'equal)))
+                                         (make-fact :type (if (null (rest types)) (first types) (cons 'or types))
+                                                    :vector-role-values (remove nil values))))
+                                      ;; A singleton role is an identity guarantee,
+                                      ;; unlike an ordinary mutable field's value.
+                                      ((null (rest values)) (literal-fact (first values)))
+                                      (t (let ((types (remove-duplicates
+                                                       (mapcar #'generalized-role-type values)
+                                                       :test #'equal)))
+                                           (make-fact :type (if (null (rest types)) (first types) (cons 'or types))
+                                                      :role-values values)))))
+                         (:write (first facts))
+                         (:unbind (nth object-index facts))
+                         (otherwise (make-fact :type 'boolean)))))
+          (when unique
+            (setf body `(if (,(slot-case-predicate row) ,(slot-plan-object plan)) ,body
+                           (,(slot-plan-invalid plan) ,(slot-plan-object plan) ',(slot-plan-slot plan)))))
+          (values (specialize-lambda-call configuration (list (slot-plan-arguments plan) (canonical-source body)) arguments facts environment)
+                  result))))))
 
 (defun specialize-record-typep-call (configuration name arguments facts)
   (let* ((plan (configuration-plan configuration))
@@ -441,13 +504,14 @@
                              (the ,vtype ,elem))
                           (literal-fact val))))))
           (let ((elem (gensym "ROLE-ELEM"))
-                (result-type (if (null (rest elem-types)) (first elem-types) `(or ,@elem-types))))
+                (result-type (if (null (rest elem-types)) (first elem-types) `(or ,@elem-types)))
+                (elem-instances (remove nil (remove-duplicates (coerce vec 'list) :test #'eq))))
             (return-from specialize-native-call
               (values `(let ((,elem (,name ,@arguments)))
                          (unless ,(role-type-check-form configuration elem elem-types)
                            (error "Component vector element is outside sealed component types."))
                          (the ,result-type ,elem))
-                      (make-fact :type result-type)))))))
+                      (make-fact :type result-type :vector-role-values elem-instances)))))))
     (when (and (member name '(= /= < <= > >= + - 1+ 1-))
                (consp facts)
                (every (lambda (f) (and (fact-known f) (integerp (fact-value f)))) facts))

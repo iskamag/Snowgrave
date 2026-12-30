@@ -61,6 +61,16 @@
 (defun wrap-around-methods (around form)
   (if around `(call-method ,(first around) (,@(rest around) (make-method ,form))) form))
 
+(defun class-writer-generic-p (build name)
+  (some (lambda (form)
+          (and (eq (first form) 'defclass)
+               (some (lambda (slot)
+                       (and (consp slot)
+                            (loop for (key value) on (rest slot) by #'cddr
+                                  thereis (and (eq key :writer) (equal value name)))))
+                     (fourth form))))
+        (build-forms build)))
+
 (defun prepare-open-generics (build)
   ;; Create accessor generics through the compatibility layer too. On some
   ;; hosts the native accessor GF lacks class-only MOP applicability queries.
@@ -78,7 +88,7 @@
                                   (cons '&optional (loop repeat (length (lambda-shape-optional shape)) collect (gensym "OPTIONAL"))))
                                 (when (lambda-shape-rest shape) (list '&rest (lambda-shape-rest shape)))
                                 (when (lambda-shape-keyp shape) '(&key &allow-other-keys))))))
-                   ((consp name) '(value object))
+                   ((or (consp name) (class-writer-generic-p build name)) '(value object))
                    (t '(object)))))
       (closer-mop:ensure-generic-function
        (open-name build name) :lambda-list lambda-list

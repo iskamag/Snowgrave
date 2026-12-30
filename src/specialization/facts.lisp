@@ -3,13 +3,14 @@
 ;;; Facts describe declared types and sealed identities; mutable fields are never sampled.
 
 (defvar *block-return-facts* nil)
+(defvar *dynamic-handler-assigned* nil)
 
 ;; Extending a contour pushes bindings onto its own slots; outer lists stay shared and unchanged.
 (defstruct (lexical-facts (:conc-name env-)) variables functions)
 (defstruct env-binding name id fact)
 (defstruct lambda-source form environment)
 
-(defstruct fact (type t) value known role-values callable (owned-callable nil :type boolean)
+(defstruct fact (type t) value known role-values vector-role-values callable (owned-callable nil :type boolean)
            (mutable nil) (declared-type t) (refinement nil) (values-facts nil))
 
 (defstruct specialization name fact source (referenced nil :type boolean))
@@ -31,7 +32,7 @@
    :functions (env-functions environment)
    :variables (loop for binding in (env-variables environment)
                     for fact = (env-binding-fact binding)
-                    collect (if (eq (fact-mutable fact) :linear)
+                    collect (if (member (fact-mutable fact) '(:linear :nonlinear) :test #'eq)
                                 (let ((declared (fact-declared-type fact)))
                                   (make-env-binding
                                    :name (env-binding-name binding)
@@ -40,6 +41,160 @@
                                                     :mutable :nonlinear
                                                     :declared-type declared)))
                                 binding))))
+
+(defun widen-nonlinear-bindings (environment &optional (vars :all))
+  (if (null vars)
+      (copy-lexical-facts environment)
+      (make-lexical-facts
+       :functions (env-functions environment)
+       :variables (loop for binding in (env-variables environment)
+                        for fact = (env-binding-fact binding)
+                        collect (if (and (eq (fact-mutable fact) :nonlinear)
+                                         (or (eq vars :all)
+                                             (member (env-binding-name binding) vars :test #'eq))
+                                         (not (equal (fact-type fact) (fact-declared-type fact))))
+                                    (let ((declared (fact-declared-type fact)))
+                                      (make-env-binding
+                                       :name (env-binding-name binding)
+                                       :id (env-binding-id binding)
+                                       :fact (make-fact :type declared
+                                                        :mutable :nonlinear
+                                                        :declared-type declared)))
+                                    binding)))))
+
+(defun widen-nonlinear-in-place (environment &optional (vars :all))
+  (unless (null vars)
+    (setf (env-variables environment)
+          (env-variables (widen-nonlinear-bindings environment vars))))
+  environment)
+
+(defun merge-assigned-vars (left right)
+  (cond ((or (eq left :all) (eq right :all)) :all)
+        ((null left) right)
+        ((null right) left)
+        (t (union left right :test #'eq))))
+
+(defun var-in-assigned-p (var assigned)
+  (or (eq assigned :all)
+      (not (null (member var assigned :test #'eq)))))
+
+(defun callable-assigned-variables (callable &optional visited)
+  "Conservatively collect lexical variable names assigned by invoking CALLABLE
+(a LOCAL-SOURCE or LAMBDA-SOURCE), transitively through captured local functions
+and downward closures. Returns a list of variable names, or :ALL if an unknown
+callable or opaque indirect call may be reached."
+  (cond
+    ((member callable visited :test #'eq) nil)
+    ((or (local-source-p callable) (lambda-source-p callable))
+     (let* ((form (if (local-source-p callable)
+                      (cons 'lambda (local-source-definition callable))
+                      (lambda-source-form callable)))
+            (env (if (local-source-p callable)
+                     (local-source-environment callable)
+                     (lambda-source-environment callable)))
+            (next-visited (cons callable visited))
+            (result (assigned-source-variables form)))
+       (labels ((add (vars)
+                  (setf result (merge-assigned-vars result vars)))
+                (check-fn-ref (name)
+                  (let ((local (cdr (assoc name (env-functions env) :test #'equal))))
+                    (when local
+                      (add (callable-assigned-variables local next-visited)))))
+                (walk-ll (ll)
+                  (dolist (item ll)
+                    (when (and (consp item) (consp (rest item)))
+                      (walk (second item)))))
+                (walk (node)
+                  (when (eq result :all) (return-from walk))
+                  (cond
+                    ((symbolp node)
+                     (let ((fact (env-variable-fact env node)))
+                       (when fact
+                         (cond ((downward-closure-fact-p fact)
+                                (add (callable-assigned-variables (fact-callable fact) next-visited)))
+                               ((and (fact-callable fact) (function-name-p (fact-callable fact)))
+                                nil)
+                               ((or (fact-callable fact)
+                                    (fact-owned-callable fact)
+                                    (and (not (eq (fact-type fact) t))
+                                         (subtypep (fact-type fact) 'function)))
+                                (setf result :all))))))
+                    ((consp node)
+                     (let ((head (first node)))
+                       (case head
+                         ((quote load-time-value declare go) nil)
+                         (function
+                          (let ((target (second node)))
+                            (cond ((and (consp target) (eq (first target) 'lambda))
+                                   (walk target))
+                                  ((function-name-p target)
+                                   (check-fn-ref target)))))
+                         ((let let*)
+                          (dolist (b (second node))
+                            (when (consp b) (walk (second b))))
+                          (dolist (sub (cddr node)) (walk sub)))
+                         ((flet labels)
+                          (dolist (fn (second node))
+                            (walk-ll (second fn))
+                            (dolist (sub (cddr fn)) (walk sub)))
+                          (dolist (sub (cddr node)) (walk sub)))
+                         (lambda
+                          (walk-ll (second node))
+                          (dolist (sub (cddr node)) (walk sub)))
+                         ((setq setf)
+                          (loop for (place val) on (rest node) by #'cddr
+                                do (when (consp place)
+                                     (dolist (sub (rest place)) (walk sub)))
+                                   (walk val)))
+                         (multiple-value-bind
+                          (walk (third node))
+                          (dolist (sub (cdddr node)) (walk sub)))
+                         ((the return-from)
+                          (walk (third node)))
+                         (block
+                          (dolist (sub (cddr node)) (walk sub)))
+                         (tagbody
+                          (dolist (sub (rest node))
+                            (unless (atom sub) (walk sub))))
+                         ((dotimes %dotimes)
+                          (let* ((taggedp (eq head '%dotimes))
+                                 (spec (if taggedp (third node) (second node)))
+                                 (body (if taggedp (cdddr node) (cddr node))))
+                            (walk (second spec))
+                            (when (consp (cddr spec)) (walk (third spec)))
+                            (dolist (sub (nth-value 1 (body-parts body)))
+                              (unless (atom sub) (walk sub)))))
+                         ((handler-bind restart-bind)
+                          (dolist (b (second node))
+                            (dolist (sub (rest b)) (walk sub)))
+                          (dolist (sub (cddr node)) (walk sub)))
+                         ((handler-case restart-case)
+                          (walk (second node))
+                          (dolist (clause (cddr node))
+                            (walk-ll (second clause))
+                            (dolist (sub (cddr clause)) (walk sub))))
+                         (otherwise
+                          (cond ((consp head) (walk head))
+                                ((function-name-p head) (check-fn-ref head)))
+                          (dolist (sub (rest node)) (walk sub)))))))))
+         (walk form))
+       result))
+    (t :all)))
+
+(defun call-assigned-variables (callee arg-facts)
+  "Collect lexical variables that calling CALLEE (a LOCAL-SOURCE, LAMBDA-SOURCE,
+or NIL for a known global function) with ARG-FACTS may assign. Returns a list
+of variable names or :ALL."
+  (let ((result (merge-assigned-vars *dynamic-handler-assigned*
+                                     (if callee (callable-assigned-variables callee) nil))))
+    (dolist (f arg-facts result)
+      (when (eq result :all) (return :all))
+      (cond ((downward-closure-fact-p f)
+             (setf result (merge-assigned-vars result (callable-assigned-variables (fact-callable f)))))
+            ((and (fact-callable f) (function-name-p (fact-callable f)))
+             nil)
+            ((or (fact-callable f) (fact-owned-callable f))
+             (setf result :all))))))
 
 (defun primary-values-type (type)
   (if (and (consp type) (eq (first type) 'values))
@@ -115,8 +270,9 @@
   (loop for base in base-vars
         for name = (env-binding-name base)
         for base-fact = (env-binding-fact base)
+        for mut = (fact-mutable base-fact)
         collect
-        (if (and (eq (fact-mutable base-fact) :linear)
+        (if (and (member mut '(:linear :nonlinear) :test #'eq)
                  (member name assigned-vars :test #'eq))
             (let* ((id (env-binding-id base))
                    (then-binding (find id then-vars :key #'env-binding-id :test #'eq))
@@ -130,33 +286,36 @@
                     (make-env-binding
                      :name name :id id
                      :fact (make-fact :type (refined-type (fact-type joined) declared)
+                                      :vector-role-values (fact-vector-role-values joined)
                                       :owned-callable (fact-owned-callable joined)
-                                      :mutable :linear
+                                      :mutable mut
                                       :declared-type declared)))))
             base)))
 
 (defun env-sync-outer (outer inner assigned-vars)
-  (when assigned-vars
-    (let ((inner-vars (env-variables inner)))
-      (setf (env-variables outer)
-            (loop for base in (env-variables outer)
-                  for name = (env-binding-name base)
-                  for base-fact = (env-binding-fact base)
-                  collect
-                  (if (and (eq (fact-mutable base-fact) :linear)
-                           (member name assigned-vars :test #'eq))
-                      (let ((matched (find (env-binding-id base) inner-vars :key #'env-binding-id :test #'eq)))
-                        (if (and matched (not (eq (env-binding-fact matched) base-fact)))
-                            (let ((declared (fact-declared-type base-fact))
-                                  (in-fact (env-binding-fact matched)))
-                              (make-env-binding
-                               :name name :id (env-binding-id base)
-                               :fact (make-fact :type (refined-type (fact-type in-fact) declared)
-                                                :owned-callable (fact-owned-callable in-fact)
-                                                :mutable :linear
-                                                :declared-type declared)))
-                            base))
-                      base))))))
+  (let ((inner-vars (env-variables inner)))
+    (setf (env-variables outer)
+          (loop for base in (env-variables outer)
+                for name = (env-binding-name base)
+                for base-fact = (env-binding-fact base)
+                for mut = (fact-mutable base-fact)
+                collect
+                (if (or (eq mut :nonlinear)
+                        (and (eq mut :linear)
+                             (member name assigned-vars :test #'eq)))
+                    (let ((matched (find (env-binding-id base) inner-vars :key #'env-binding-id :test #'eq)))
+                      (if (and matched (not (eq (env-binding-fact matched) base-fact)))
+                          (let ((declared (fact-declared-type base-fact))
+                                (in-fact (env-binding-fact matched)))
+                            (make-env-binding
+                             :name name :id (env-binding-id base)
+                             :fact (make-fact :type (refined-type (fact-type in-fact) declared)
+                                              :vector-role-values (fact-vector-role-values in-fact)
+                                              :owned-callable (fact-owned-callable in-fact)
+                                              :mutable mut
+                                              :declared-type declared)))
+                          base))
+                    base)))))
 
 (defun configuration-plan (configuration)
   (closed-unit-plan (configuration-unit configuration)))
@@ -171,9 +330,7 @@
 
 (defun literal-fact (value)
   (let ((callable (and (functionp value) value)))
-    (make-fact :type (cond ((null value) 'null) ((eq value t) '(eql t))
-                           ((numberp value) (type-of value))
-                           (t (class-name (class-of value))))
+    (make-fact :type (portable-value-type value)
                :value value :known t :callable callable
                :owned-callable (not (null callable)))))
 
@@ -197,6 +354,8 @@
             (fact-identity-key configuration (fact-value fact)))
           (when (fact-role-values fact)
             (mapcar (lambda (v) (fact-identity-key configuration v)) (fact-role-values fact)))
+          (when (fact-vector-role-values fact)
+            (mapcar (lambda (v) (fact-identity-key configuration v)) (fact-vector-role-values fact)))
           ;; Compare lambda syntax within the same contour. Do not descend into
           ;; lexical records: recursive LABELS scopes can contain cycles.
           (cond ((lambda-source-p callable)
@@ -220,12 +379,30 @@
                   for rf = (or (nth i rl) (literal-fact nil))
                   collect (copy-immutable-fact (fact-union configuration lf rf))))))))
 
+(defun fact-vector-role-union (left right)
+  (labels ((fact-candidates (fact)
+             (cond ((subtypep (fact-type fact) 'null)
+                    (values nil t))
+                   ((fact-vector-role-values fact)
+                    (values (fact-vector-role-values fact) t))
+                   ((fact-role-values fact)
+                    (values (remove nil (fact-role-values fact)) t))
+                   ((fact-known fact)
+                    (let ((v (fact-value fact)))
+                      (values (if (null v) nil (list v)) t)))
+                   (t (values nil nil)))))
+    (multiple-value-bind (lv lok) (fact-candidates left)
+      (multiple-value-bind (rv rok) (fact-candidates right)
+        (when (and lok rok (or lv rv))
+          (remove-duplicates (append lv rv) :test #'eq))))))
+
 (defun fact-union (configuration left right)
   (if (and (equal (fact-key configuration left) (fact-key configuration right))
            (null (fact-values-facts left))
            (null (fact-values-facts right)))
       left
       (make-fact :type (type-union (fact-type left) (fact-type right))
+                 :vector-role-values (fact-vector-role-union left right)
                  :owned-callable (or (fact-owned-callable left) (fact-owned-callable right))
                  :values-facts (fact-values-union configuration left right))))
 
@@ -290,7 +467,7 @@
                    (function
                     (when (and (consp (second node)) (eq (first (second node)) 'lambda))
                       (mark-all (second node))))
-                   ((lambda tagbody dotimes %dotimes unwind-protect handler-case handler-bind restart-case restart-bind)
+                   ((lambda tagbody dotimes %dotimes unwind-protect handler-case handler-bind restart-case restart-bind catch)
                     (mark-all node))
                    (block
                     (if (source-return-p (second node) (cddr node))

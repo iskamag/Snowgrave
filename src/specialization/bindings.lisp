@@ -429,7 +429,7 @@ loop right at the call site with the closure arguments eliminated."
            (entry (list key-tag closure-keys local-fn record-rec closure-syntax)))
       (multiple-value-bind (body fact)
           (let ((*downward-recursive-targets* (cons entry *downward-recursive-targets*)))
-            (specialize-lambda-call configuration renamed arguments facts environment nil))
+            (specialize-lambda-call configuration renamed arguments facts (copy-lexical-facts environment) nil))
         (when (or (fact-callable fact) (fact-owned-callable fact))
           (unsupported :configuration-indirect-call
                        "Downward lexical closure escapes from ~S." key-tag))
@@ -469,7 +469,7 @@ loop right at the call site with the closure arguments eliminated."
                                          closure-syntax)
                   do (multiple-value-bind (rec-body rec-fact)
                          (let ((*downward-recursive-targets* (cons next-entry *downward-recursive-targets*)))
-                           (specialize-lambda-call configuration renamed pass-args pass-facts environment nil))
+                           (specialize-lambda-call configuration renamed pass-args pass-facts (copy-lexical-facts environment) nil))
                        (when (or (fact-callable rec-fact) (fact-owned-callable rec-fact))
                          (unsupported :configuration-indirect-call
                                       "Downward lexical closure escapes from recursive ~S." key-tag))
@@ -609,9 +609,12 @@ loop right at the call site with the closure arguments eliminated."
   (when (some #'downward-closure-fact-p facts)
     (return-from specialize-local-call
       (specialize-downward-closure-call configuration local (local-source-definition local)
-                                        arguments facts (local-source-environment local)
+                                        arguments facts (copy-lexical-facts (local-source-environment local))
                                         (local-source-name local))))
-  (let* ((scope (local-source-scope local)) (key (list local (mapcar (lambda (fact) (fact-key configuration fact)) facts)))
+  (let* ((scope (local-source-scope local))
+         (key (list local
+                    (mapcar (lambda (fact) (fact-key configuration fact)) facts)
+                    *dynamic-handler-assigned*))
          (item (gethash key (local-scope-cache scope))))
     (unless item
       (setf item (make-specialization :name (gensym "LOCAL"))
@@ -619,7 +622,7 @@ loop right at the call site with the closure arguments eliminated."
       (let ((parameters (loop repeat (length arguments) collect (gensym "INPUT"))))
         (multiple-value-bind (body fact)
             (specialize-lambda-call configuration (local-source-definition local) parameters facts
-                                    (local-source-environment local) (local-source-name local))
+                                    (copy-lexical-facts (local-source-environment local)) (local-source-name local))
           (setf (specialization-fact item) fact
                 (specialization-source item) `(,(specialization-name item) ,parameters ,body))
           (push item (local-scope-definitions scope)))))
